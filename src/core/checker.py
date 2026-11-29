@@ -792,7 +792,15 @@ async def _ig_check(checker: CurlCffiFacebookChecker, username: str) -> UidCheck
             )
 
     checker.report_proxy(proxy, ok=outcome != CheckOutcome.ERROR)
-    if outcome == CheckOutcome.LIVE:
+    if outcome == CheckOutcome.ERROR:
+        logger.warning(
+            "ig_check_error user=%s status=%s detail=%s final_url=%s",
+            clean,
+            status,
+            detail,
+            final_url,
+        )
+    elif outcome == CheckOutcome.LIVE:
         checker.remember_profile(Platform.INSTAGRAM, clean, name, avatar)
     return UidCheckResult(
         uid=clean,
@@ -845,6 +853,8 @@ async def _tt_check(
             outcome, detail = CheckOutcome.ERROR, f"tt_unexpected_{status}"
 
         checker.report_proxy(proxy, ok=outcome != CheckOutcome.ERROR)
+        if outcome == CheckOutcome.ERROR:
+            logger.warning("tt_uid_check_error uid=%s status=%s detail=%s", clean, status, detail)
         if not fetch_profile or outcome != CheckOutcome.LIVE or not resolved_handle:
             return UidCheckResult(
                 uid=clean,
@@ -897,7 +907,9 @@ async def _tt_check(
             tt_uid = uid_match.group(1) if uid_match else ""
 
     checker.report_proxy(proxy, ok=outcome != CheckOutcome.ERROR)
-    if outcome == CheckOutcome.LIVE:
+    if outcome == CheckOutcome.ERROR:
+        logger.warning("tt_user_check_error user=%s status=%s detail=%s", handle, status, detail)
+    elif outcome == CheckOutcome.LIVE:
         for key in {handle, tt_uid, clean}:
             if key:
                 checker.remember_profile(Platform.TIKTOK, key, name, avatar)
