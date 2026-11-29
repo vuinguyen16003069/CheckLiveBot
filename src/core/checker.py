@@ -124,7 +124,18 @@ class ProxyPool:
         base_cooldown_seconds: float = 15.0,
         max_cooldown_seconds: float = 60.0,
     ) -> None:
-        self._proxies = [p.strip() for p in proxies or [] if p.strip()]
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in proxies or []:
+            item = raw.strip()
+            if not item:
+                continue
+            if "://" not in item:
+                item = f"http://{item}"
+            if item not in seen:
+                seen.add(item)
+                normalized.append(item)
+        self._proxies = normalized
         self._base_cooldown = max(1.0, base_cooldown_seconds)
         self._max_cooldown = max(self._base_cooldown, max_cooldown_seconds)
         self._cursor = 0
@@ -144,7 +155,7 @@ class ProxyPool:
         order = [(self._cursor + offset) % total for offset in range(total)]
         chosen = next((i for i in order if self._ready_at(i) <= now), None)
         if chosen is None:
-            chosen = min(order, key=self._ready_at)
+            return None
 
         self._cursor = (chosen + 1) % total
         return self._proxies[chosen]
@@ -159,7 +170,7 @@ class ProxyPool:
         self._cooldown_until[proxy] = now + cooldown
         if self.healthy_count() == 0 and now - self._last_exhausted_log >= 60.0:
             self._last_exhausted_log = now
-            logger.warning("proxy_pool_exhausted total=%s", len(self._proxies))
+            logger.warning("proxy_pool_exhausted_fallback_direct total=%s", len(self._proxies))
 
     def report_success(self, proxy: str | None) -> None:
         if not proxy:
@@ -250,6 +261,11 @@ class CurlCffiFacebookChecker:
             await self.session.close()
             await self.profile_session.close()
 
+    def proxy_attempts(self) -> int:
+        if self.max_retries <= 1 or len(self._proxy_pool) == 0:
+            return 1
+        return min(self.max_retries + 1, len(self._proxy_pool) + 1)
+
     def options(
         self,
         *,
@@ -325,48 +341,56 @@ class CurlCffiFacebookChecker:
         if not _is_http_url(url):
             return None
 
-        opts, proxy = self.options(
-            allow_redirects=True,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                ),
-                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-            },
-        )
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        for _ in range(self.proxy_attempts()):
+            opts, proxy = self.options(allow_redirects=True, headers=headers)
+            try:
+                async with self.http_sem:
+                    response: Any = await self.profile_session.get(url, **opts)
 
-        def reject(reason: str) -> None:
-            self._proxy_pool.report_failure(proxy)
-            logger.warning("fb_avatar_rejected reason=%s", reason)
+                status = _status(response)
+                if status != 200:
+                    self._proxy_pool.report_failure(proxy)
+                    logger.warning("fb_avatar_rejected reason=%s", f"status={status}")
+                    if proxy is None:
+                        return None
+                    continue
 
-        try:
-            async with self.http_sem:
-                response: Any = await self.profile_session.get(url, **opts)
+                content_type = _header(response, "content-type").lower()
+                if content_type and not content_type.startswith("image/"):
+                    self._proxy_pool.report_failure(proxy)
+                    logger.warning("fb_avatar_rejected reason=%s", f"content_type={content_type}")
+                    if proxy is None:
+                        return None
+                    continue
 
-            status = _status(response)
-            if status != 200:
-                return reject(f"status={status}")
+                content = getattr(response, "content", b"")
+                if not isinstance(content, (bytes, bytearray)) or not (
+                    0 < len(content) <= 5 * 1024 * 1024
+                ):
+                    return None
 
-            content_type = _header(response, "content-type").lower()
-            if content_type and not content_type.startswith("image/"):
-                return reject(f"content_type={content_type}")
+                if bytes(content[:32]).lstrip().lower().startswith((b"<html", b"<!doctype")):
+                    self._proxy_pool.report_failure(proxy)
+                    logger.warning("fb_avatar_rejected reason=%s", "html_payload")
+                    if proxy is None:
+                        return None
+                    continue
 
-            content = getattr(response, "content", b"")
-            if not isinstance(content, (bytes, bytearray)) or not (
-                0 < len(content) <= 5 * 1024 * 1024
-            ):
-                return None
-
-            if bytes(content[:32]).lstrip().lower().startswith((b"<html", b"<!doctype")):
-                return reject("html_payload")
-
-            self._proxy_pool.report_success(proxy)
-            return bytes(content)
-        except Exception as exc:
-            self._proxy_pool.report_failure(proxy)
-            logger.warning("fb_avatar_download_failed error=%s", _redact_proxy_auth(exc))
-            return None
+                self._proxy_pool.report_success(proxy)
+                return bytes(content)
+            except Exception as exc:
+                self._proxy_pool.report_failure(proxy)
+                logger.warning("fb_avatar_download_failed error=%s", _redact_proxy_auth(exc))
+                if proxy is None:
+                    return None
+        return None
 
     async def resolve_uid_from_url(self, url: str) -> str | None:
         return cast(str | None, await _fb_check(self, url, mode="resolve"))
@@ -591,64 +615,67 @@ async def _fb_check(
 ) -> UidCheckResult | tuple[str | None, str | None] | str | None:
     if mode == "profile":
         url = f"https://www.facebook.com/profile.php?id={target}"
-        opts, proxy = checker.options(
-            allow_redirects=True,
-            stream=True,
-            headers={
-                "User-Agent": "WhatsApp/2.23.20.0",
-                "Accept": "text/html,application/xhtml+xml",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
-        response: Any = None
-        try:
-            async with checker.http_sem:
-                response = await checker.profile_session.get(url, **opts)
-                status = _status(response)
-                final_url = str(getattr(response, "url", url) or url)
+        headers = {
+            "User-Agent": "WhatsApp/2.23.20.0",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        for _ in range(checker.proxy_attempts()):
+            opts, proxy = checker.options(allow_redirects=True, stream=True, headers=headers)
+            response: Any = None
+            try:
+                async with checker.http_sem:
+                    response = await checker.profile_session.get(url, **opts)
+                    status = _status(response)
+                    final_url = str(getattr(response, "url", url) or url)
 
-                if status >= 400:
-                    return checker.fail_profile(proxy, "fb_profile_info_http_error", target, status)
-                if _contains_any(
-                    final_url.lower(),
-                    ("/login", "/checkpoint", "/recover/", "login.php", "unsupportedbrowser"),
-                ):
-                    return checker.fail_profile(
-                        proxy, "fb_profile_info_login_wall", target, final_url
+                    if status >= 400:
+                        checker.fail_profile(proxy, "fb_profile_info_http_error", target, status)
+                        if proxy is None:
+                            return None, None
+                        continue
+                    if _contains_any(
+                        final_url.lower(),
+                        ("/login", "/checkpoint", "/recover/", "login.php", "unsupportedbrowser"),
+                    ):
+                        checker.fail_profile(proxy, "fb_profile_info_login_wall", target, final_url)
+                        if proxy is None:
+                            return None, None
+                        continue
+
+                    body = await checker.read_head(response)
+
+                name, avatar = parse_public_profile_html(body) if body else (None, None)
+                if name is None and avatar is None:
+                    logger.warning(
+                        "fb_profile_info_empty uid=%s status=%s final_url=%s",
+                        target,
+                        status,
+                        final_url,
                     )
+                    return None, None
 
-                body = await checker.read_head(response)
-
-            name, avatar = parse_public_profile_html(body) if body else (None, None)
-            if name is None and avatar is None:
-                logger.warning(
-                    "fb_profile_info_empty uid=%s status=%s final_url=%s", target, status, final_url
-                )
-                return None, None
-
-            checker.report_proxy(proxy, ok=True)
-            return name, avatar
-        except Exception as exc:
-            return checker.fail_profile(proxy, "fb_profile_info_failed", target, exc)
-        finally:
-            await _aclose(response)
+                checker.report_proxy(proxy, ok=True)
+                return name, avatar
+            except Exception as exc:
+                checker.fail_profile(proxy, "fb_profile_info_failed", target, exc)
+                if proxy is None:
+                    return None, None
+            finally:
+                await _aclose(response)
+        return None, None
 
     if mode == "resolve":
         if not _is_allowed_fb_url(target):
             return None
 
-        opts, proxy = checker.options(
-            allow_redirects=True,
-            max_redirects=5,
-            stream=True,
-            headers={
-                "Accept": "text/html,application/xhtml+xml",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Sec-Fetch-Dest": "document",
-                "Sec-Fetch-Mode": "navigate",
-                "Sec-Fetch-Site": "none",
-            },
-        )
+        headers = {
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+        }
         uid_patterns = (
             r"fb://profile/([1-9]\d{0,19})",
             r'"userID"\s*:\s*"([1-9]\d{0,19})"',
@@ -659,54 +686,64 @@ async def _fb_check(
         def find_uid(text: str) -> str | None:
             return next((m.group(1) for p in uid_patterns if (m := re.search(p, text))), None)
 
-        response = None
-        try:
-            async with checker.http_sem:
-                response = await checker.session.get(target, **opts)
+        for _ in range(checker.proxy_attempts()):
+            opts, proxy = checker.options(
+                allow_redirects=True, max_redirects=5, stream=True, headers=headers
+            )
+            response = None
+            try:
+                async with checker.http_sem:
+                    response = await checker.session.get(target, **opts)
 
-                final_url = str(getattr(response, "url", "") or "")
-                match = (
-                    re.search(
-                        r"(?:profile\.php\?[^#\s]*\bid=|facebook\.com/|fb\.com/)([1-9]\d{0,19})(?:[/?#&]|$)",
-                        final_url,
-                        re.IGNORECASE,
+                    final_url = str(getattr(response, "url", "") or "")
+                    match = (
+                        re.search(
+                            r"(?:profile\.php\?[^#\s]*\bid=|facebook\.com/|fb\.com/)([1-9]\d{0,19})(?:[/?#&]|$)",
+                            final_url,
+                            re.IGNORECASE,
+                        )
+                        if final_url
+                        else None
                     )
-                    if final_url
-                    else None
-                )
-                if match:
+                    if match:
+                        checker.report_proxy(proxy, ok=True)
+                        return match.group(1)
+
+                    if _status(response) >= 400:
+                        checker.report_proxy(proxy, ok=False)
+                        if proxy is None:
+                            return None
+                        continue
+
+                    uid: str | None = None
+                    if not callable(getattr(response, "aiter_content", None)):
+                        raw_text = getattr(response, "text", "")
+                        uid = find_uid(raw_text) if isinstance(raw_text, str) else None
+                    else:
+                        buf = bytearray()
+                        async for chunk in response.aiter_content():
+                            buf.extend(chunk)
+                            if found := find_uid(
+                                buf[-(len(chunk) + 64) :].decode("utf-8", errors="ignore")
+                            ):
+                                uid = found
+                                break
+                            if len(buf) >= 524_288:
+                                break
+
+                if uid:
                     checker.report_proxy(proxy, ok=True)
-                    return match.group(1)
-
-                if _status(response) >= 400:
-                    checker.report_proxy(proxy, ok=False)
+                return uid
+            except Exception as exc:
+                checker.report_proxy(proxy, ok=False)
+                logger.warning(
+                    "fb_resolve_uid_failed url=%s error=%s", target, _redact_proxy_auth(exc)
+                )
+                if proxy is None:
                     return None
-
-                uid: str | None = None
-                if not callable(getattr(response, "aiter_content", None)):
-                    raw_text = getattr(response, "text", "")
-                    uid = find_uid(raw_text) if isinstance(raw_text, str) else None
-                else:
-                    buf = bytearray()
-                    async for chunk in response.aiter_content():
-                        buf.extend(chunk)
-                        if found := find_uid(
-                            buf[-(len(chunk) + 64) :].decode("utf-8", errors="ignore")
-                        ):
-                            uid = found
-                            break
-                        if len(buf) >= 524_288:
-                            break
-
-            if uid:
-                checker.report_proxy(proxy, ok=True)
-            return uid
-        except Exception as exc:
-            checker.report_proxy(proxy, ok=False)
-            logger.warning("fb_resolve_uid_failed url=%s error=%s", target, _redact_proxy_auth(exc))
-            return None
-        finally:
-            await _aclose(response)
+            finally:
+                await _aclose(response)
+        return None
 
     url = f"https://graph.facebook.com/{target}/picture?type=normal&redirect=false"
     last_error: _RetryableCheckError | None = None
@@ -732,83 +769,94 @@ async def _fb_check(
 async def _ig_check(checker: CurlCffiFacebookChecker, username: str) -> UidCheckResult:
     clean = _clean_handle(username)
     url = f"https://www.instagram.com/{clean}/"
-    opts, proxy = checker.options(
-        allow_redirects=True,
-        stream=True,
-        headers={
-            "User-Agent": "WhatsApp/2.23.20.0",
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-    )
+    headers = {
+        "User-Agent": "WhatsApp/2.23.20.0",
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    last_result = UidCheckResult(uid=clean, outcome=CheckOutcome.ERROR, detail="ig_retry_exhausted")
 
-    response: Any = None
-    try:
-        async with checker.http_sem:
-            response = await checker.profile_session.get(url, **opts)
-            status = _status(response)
-            final_url = str(getattr(response, "url", url) or url)
-            body = await checker.read_head(response) if status == 200 else ""
-    except Exception as exc:
-        return checker.fail_check(clean, proxy, "ig_check_failed", exc)
-    finally:
-        await _aclose(response)
+    for _ in range(checker.proxy_attempts()):
+        opts, proxy = checker.options(allow_redirects=True, stream=True, headers=headers)
+        response: Any = None
+        try:
+            async with checker.http_sem:
+                response = await checker.profile_session.get(url, **opts)
+                status = _status(response)
+                final_url = str(getattr(response, "url", url) or url)
+                body = await checker.read_head(response) if status == 200 else ""
+        except Exception as exc:
+            last_result = checker.fail_check(clean, proxy, "ig_check_failed", exc)
+            if proxy is None:
+                return last_result
+            continue
+        finally:
+            await _aclose(response)
 
-    outcome: CheckOutcome
-    detail: str | None
-    name: str | None = None
-    avatar: str | None = None
-    profile_id = ""
+        outcome: CheckOutcome
+        detail: str | None
+        name: str | None = None
+        avatar: str | None = None
+        profile_id = ""
 
-    if status == 404:
-        outcome, detail = CheckOutcome.DIE, "ig_http_404"
-    elif status != 200:
-        outcome, detail = CheckOutcome.ERROR, f"ig_http_{status}"
-    elif _contains_any(final_url.lower(), ("/accounts/login", "/challenge/", "/checkpoint")):
-        outcome, detail = CheckOutcome.ERROR, "ig_login_wall"
-    else:
-        og_title = _meta_content(body, "og:title")
-        if not og_title:
-            outcome, detail = CheckOutcome.DIE, "ig_no_og_title"
-        elif og_title.lower().strip() in {"instagram", "login • instagram", "log in • instagram"}:
-            outcome, detail = CheckOutcome.ERROR, "ig_login_title"
+        if status == 404:
+            outcome, detail = CheckOutcome.DIE, "ig_http_404"
+        elif status != 200:
+            outcome, detail = CheckOutcome.ERROR, f"ig_http_{status}"
+        elif _contains_any(final_url.lower(), ("/accounts/login", "/challenge/", "/checkpoint")):
+            outcome, detail = CheckOutcome.ERROR, "ig_login_wall"
         else:
-            outcome, detail = CheckOutcome.LIVE, None
-            display_name = og_title.split(" (@", 1)[0].strip()
-            name = (
-                f"@{clean}"
-                if not display_name or display_name.lower() == "instagram"
-                else display_name
-            )
-            og_image = _meta_content(body, "og:image")
-            avatar = og_image if og_image and _is_http_url(og_image) else None
-            profile_id = next(
-                (
-                    m.group(1)
-                    for pattern in (r'"profile_id"\s*:\s*"(\d+)"', r"profilePage_(\d+)")
-                    if (m := re.search(pattern, body))
-                ),
-                "",
-            )
+            og_title = _meta_content(body, "og:title")
+            if not og_title:
+                outcome, detail = CheckOutcome.DIE, "ig_no_og_title"
+            elif og_title.lower().strip() in {
+                "instagram",
+                "login • instagram",
+                "log in • instagram",
+            }:
+                outcome, detail = CheckOutcome.ERROR, "ig_login_title"
+            else:
+                outcome, detail = CheckOutcome.LIVE, None
+                display_name = og_title.split(" (@", 1)[0].strip()
+                name = (
+                    f"@{clean}"
+                    if not display_name or display_name.lower() == "instagram"
+                    else display_name
+                )
+                og_image = _meta_content(body, "og:image")
+                avatar = og_image if og_image and _is_http_url(og_image) else None
+                profile_id = next(
+                    (
+                        m.group(1)
+                        for pattern in (r'"profile_id"\s*:\s*"(\d+)"', r"profilePage_(\d+)")
+                        if (m := re.search(pattern, body))
+                    ),
+                    "",
+                )
 
-    checker.report_proxy(proxy, ok=outcome != CheckOutcome.ERROR)
-    if outcome == CheckOutcome.ERROR:
-        logger.warning(
-            "ig_check_error user=%s status=%s detail=%s final_url=%s",
-            clean,
-            status,
-            detail,
-            final_url,
+        checker.report_proxy(proxy, ok=outcome != CheckOutcome.ERROR)
+        if outcome == CheckOutcome.ERROR:
+            logger.warning(
+                "ig_check_error user=%s status=%s detail=%s final_url=%s",
+                clean,
+                status,
+                detail,
+                final_url,
+            )
+            last_result = UidCheckResult(
+                uid=clean, outcome=outcome, detail=detail, username=clean, platform_uid=profile_id
+            )
+            if proxy is None:
+                return last_result
+            continue
+
+        if outcome == CheckOutcome.LIVE:
+            checker.remember_profile(Platform.INSTAGRAM, clean, name, avatar)
+        return UidCheckResult(
+            uid=clean, outcome=outcome, detail=detail, username=clean, platform_uid=profile_id
         )
-    elif outcome == CheckOutcome.LIVE:
-        checker.remember_profile(Platform.INSTAGRAM, clean, name, avatar)
-    return UidCheckResult(
-        uid=clean,
-        outcome=outcome,
-        detail=detail,
-        username=clean,
-        platform_uid=profile_id,
-    )
+
+    return last_result
 
 
 async def _tt_check(
@@ -822,101 +870,141 @@ async def _tt_check(
 
     if clean.isdigit():
         url = f"https://www.tiktok.com/share/user/{clean}"
-        opts, proxy = checker.options(
-            allow_redirects=False, headers={"User-Agent": "WhatsApp/2.23.20.0"}
+        uid_result = UidCheckResult(
+            uid=clean, outcome=CheckOutcome.ERROR, detail="tt_retry_exhausted", platform_uid=clean
         )
-        try:
-            async with checker.http_sem:
-                response: Any = await checker.profile_session.get(url, **opts)
-            status = _status(response)
-            location = _header(response, "location")
-        except Exception as exc:
-            return checker.fail_check(clean, proxy, "tt_uid_check_failed", exc)
-
-        outcome: CheckOutcome
-        detail: str | None
         resolved_handle = ""
-        if status in (403, 429) or status >= 500:
-            outcome, detail = CheckOutcome.ERROR, f"tt_http_{status}"
-        elif status in (301, 302, 307, 308) and location:
-            if "/404" in location.lower():
-                outcome, detail = CheckOutcome.DIE, "tt_redirect_404"
-            elif match := re.search(
-                r"tiktok\.com/@([A-Za-z0-9._]{2,24})(?:[/?#]|$)", location, re.IGNORECASE
-            ):
-                outcome, detail, resolved_handle = CheckOutcome.LIVE, None, match.group(1).lower()
+        for _ in range(checker.proxy_attempts()):
+            opts, proxy = checker.options(
+                allow_redirects=False, headers={"User-Agent": "WhatsApp/2.23.20.0"}
+            )
+            try:
+                async with checker.http_sem:
+                    response: Any = await checker.profile_session.get(url, **opts)
+                status = _status(response)
+                location = _header(response, "location")
+            except Exception as exc:
+                uid_result = checker.fail_check(clean, proxy, "tt_uid_check_failed", exc)
+                if proxy is None:
+                    return uid_result
+                continue
+
+            outcome: CheckOutcome
+            detail: str | None
+            resolved_handle = ""
+            if status in (403, 429) or status >= 500:
+                outcome, detail = CheckOutcome.ERROR, f"tt_http_{status}"
+            elif status in (301, 302, 307, 308) and location:
+                if "/404" in location.lower():
+                    outcome, detail = CheckOutcome.DIE, "tt_redirect_404"
+                elif match := re.search(
+                    r"tiktok\.com/@([A-Za-z0-9._]{2,24})(?:[/?#]|$)", location, re.IGNORECASE
+                ):
+                    outcome, detail, resolved_handle = (
+                        CheckOutcome.LIVE,
+                        None,
+                        match.group(1).lower(),
+                    )
+                else:
+                    outcome, detail = CheckOutcome.ERROR, f"tt_unexpected_{status}"
+            elif status == 404:
+                outcome, detail = CheckOutcome.DIE, "tt_http_404"
             else:
                 outcome, detail = CheckOutcome.ERROR, f"tt_unexpected_{status}"
-        elif status == 404:
-            outcome, detail = CheckOutcome.DIE, "tt_http_404"
-        else:
-            outcome, detail = CheckOutcome.ERROR, f"tt_unexpected_{status}"
 
-        checker.report_proxy(proxy, ok=outcome != CheckOutcome.ERROR)
-        if outcome == CheckOutcome.ERROR:
-            logger.warning("tt_uid_check_error uid=%s status=%s detail=%s", clean, status, detail)
-        if not fetch_profile or outcome != CheckOutcome.LIVE or not resolved_handle:
-            return UidCheckResult(
+            checker.report_proxy(proxy, ok=outcome != CheckOutcome.ERROR)
+            uid_result = UidCheckResult(
                 uid=clean,
                 outcome=outcome,
                 detail=detail,
                 username=resolved_handle,
                 platform_uid=clean,
             )
+            if outcome == CheckOutcome.ERROR:
+                logger.warning(
+                    "tt_uid_check_error uid=%s status=%s detail=%s", clean, status, detail
+                )
+                if proxy is None:
+                    return uid_result
+                continue
+            break
+
+        if not fetch_profile or uid_result.outcome != CheckOutcome.LIVE or not resolved_handle:
+            return uid_result
         handle = resolved_handle
 
     url = f"https://www.tiktok.com/@{handle}"
-    opts, proxy = checker.options(
-        allow_redirects=True,
-        headers={"User-Agent": "WhatsApp/2.23.20.0", "Accept-Language": "en-US,en;q=0.9"},
-    )
-    try:
-        async with checker.http_sem:
-            response = await checker.profile_session.get(url, **opts)
-        status = _status(response)
-        body = _text(response)
-    except Exception as exc:
-        return checker.fail_check(handle, proxy, "tt_user_check_failed", exc)
-
-    name: str | None = None
-    avatar: str | None = None
-    tt_uid = ""
-    if status == 404:
-        outcome, detail = CheckOutcome.DIE, "tt_http_404"
-    elif status != 200:
-        outcome, detail = CheckOutcome.ERROR, f"tt_http_{status}"
-    else:
-        og_title = _meta_content(body, "og:title")
-        if not og_title:
-            outcome, detail = CheckOutcome.ERROR, "tt_missing_og_title"
-        elif og_title.strip().lower().startswith("visit tiktok to discover"):
-            outcome, detail = CheckOutcome.DIE, "tt_not_found_title"
-        else:
-            outcome, detail = CheckOutcome.LIVE, None
-            name = (
-                re.sub(r"\s+on\s+TikTok\s*$", "", og_title, flags=re.IGNORECASE).strip()
-                or f"@{handle}"
-            )
-            og_image = _meta_content(body, "og:image")
-            avatar = (
-                og_image
-                if og_image and _is_http_url(og_image) and "ibytedtos.com" not in og_image.lower()
-                else None
-            )
-            uid_match = re.search(r"snssdk\d+://user/profile/(\d+)", body)
-            tt_uid = uid_match.group(1) if uid_match else ""
-
-    checker.report_proxy(proxy, ok=outcome != CheckOutcome.ERROR)
-    if outcome == CheckOutcome.ERROR:
-        logger.warning("tt_user_check_error user=%s status=%s detail=%s", handle, status, detail)
-    elif outcome == CheckOutcome.LIVE:
-        for key in {handle, tt_uid, clean}:
-            if key:
-                checker.remember_profile(Platform.TIKTOK, key, name, avatar)
-    return UidCheckResult(
+    user_headers = {"User-Agent": "WhatsApp/2.23.20.0", "Accept-Language": "en-US,en;q=0.9"}
+    user_result = UidCheckResult(
         uid=handle,
-        outcome=outcome,
-        detail=detail,
+        outcome=CheckOutcome.ERROR,
+        detail="tt_retry_exhausted",
         username=handle,
-        platform_uid=tt_uid or (clean if clean.isdigit() else ""),
+        platform_uid=clean if clean.isdigit() else "",
     )
+    for _ in range(checker.proxy_attempts()):
+        opts, proxy = checker.options(allow_redirects=True, headers=user_headers)
+        try:
+            async with checker.http_sem:
+                response = await checker.profile_session.get(url, **opts)
+            status = _status(response)
+            body = _text(response)
+        except Exception as exc:
+            user_result = checker.fail_check(handle, proxy, "tt_user_check_failed", exc)
+            if proxy is None:
+                return user_result
+            continue
+
+        name: str | None = None
+        avatar: str | None = None
+        tt_uid = ""
+        if status == 404:
+            outcome, detail = CheckOutcome.DIE, "tt_http_404"
+        elif status != 200:
+            outcome, detail = CheckOutcome.ERROR, f"tt_http_{status}"
+        else:
+            og_title = _meta_content(body, "og:title")
+            if not og_title:
+                outcome, detail = CheckOutcome.ERROR, "tt_missing_og_title"
+            elif og_title.strip().lower().startswith("visit tiktok to discover"):
+                outcome, detail = CheckOutcome.DIE, "tt_not_found_title"
+            else:
+                outcome, detail = CheckOutcome.LIVE, None
+                name = (
+                    re.sub(r"\s+on\s+TikTok\s*$", "", og_title, flags=re.IGNORECASE).strip()
+                    or f"@{handle}"
+                )
+                og_image = _meta_content(body, "og:image")
+                avatar = (
+                    og_image
+                    if og_image
+                    and _is_http_url(og_image)
+                    and "ibytedtos.com" not in og_image.lower()
+                    else None
+                )
+                uid_match = re.search(r"snssdk\d+://user/profile/(\d+)", body)
+                tt_uid = uid_match.group(1) if uid_match else ""
+
+        checker.report_proxy(proxy, ok=outcome != CheckOutcome.ERROR)
+        user_result = UidCheckResult(
+            uid=handle,
+            outcome=outcome,
+            detail=detail,
+            username=handle,
+            platform_uid=tt_uid or (clean if clean.isdigit() else ""),
+        )
+        if outcome == CheckOutcome.ERROR:
+            logger.warning(
+                "tt_user_check_error user=%s status=%s detail=%s", handle, status, detail
+            )
+            if proxy is None:
+                return user_result
+            continue
+
+        if outcome == CheckOutcome.LIVE:
+            for key in {handle, tt_uid, clean}:
+                if key:
+                    checker.remember_profile(Platform.TIKTOK, key, name, avatar)
+        return user_result
+
+    return user_result

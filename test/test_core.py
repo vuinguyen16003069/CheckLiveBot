@@ -195,7 +195,7 @@ async def test_checker_live_die_404_and_retry_with_proxy_rotation() -> None:
     assert len(session.calls) == 3
     assert session.calls[0][1]["proxy"] == "http://p1:8080"
     assert session.calls[1][1]["proxy"] == "http://p2:8080"
-    assert session.calls[2][1]["proxy"] == "http://p1:8080"
+    assert "proxy" not in session.calls[2][1]
     assert session.closed is False
 
     session_404 = _FakeSession([_resp(404, ValueError("not json"))])
@@ -632,7 +632,7 @@ async def test_checker_stream_head_adaptive_429_redirects_and_profile_edge_cases
     pool.report_failure("http://p1:8080")
     pool.report_failure("http://p2:8080")
     assert pool.has_healthy_proxy() is False
-    assert pool.next_proxy() == "http://p1:8080"
+    assert pool.next_proxy() is None
     assert ProxyPool([]).has_healthy_proxy() is False
 
 
@@ -1270,6 +1270,7 @@ async def test_instagram_check_and_profile_edge_matrix() -> None:
     checker = CurlCffiFacebookChecker(
         session=sess,  # type: ignore[arg-type]
         proxies=["http://alice:secret@1.2.3.4:8080"],
+        max_retries=1,
         cache_ttl_seconds=0.0,
     )
 
@@ -1344,6 +1345,7 @@ async def test_tiktok_uid_and_username_edge_matrix() -> None:
     checker = CurlCffiFacebookChecker(
         session=sess,  # type: ignore[arg-type]
         proxies=["http://u:pw@9.9.9.9:80"],
+        max_retries=1,
         cache_ttl_seconds=0.0,
     )
 
@@ -1457,3 +1459,92 @@ async def test_throttling_middleware_prunes_stale_users() -> None:
     handler = AsyncMock(return_value="ok")
     assert await mw(handler, msg, {}) == "ok"
     assert len(mw._windows) < 100  # type: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_proxy_pool_auto_scheme_dedupe_rotation_and_direct_fallback_across_platforms() -> (
+    None
+):
+    from src.core.ports import Platform
+
+    pool = ProxyPool(["u:p@host1:8080", "http://u:p@host1:8080", "socks5h://u:p@host2:1080"])
+    assert len(pool) == 2
+    assert pool.next_proxy() == "http://u:p@host1:8080"
+    assert pool.next_proxy() == "socks5h://u:p@host2:1080"
+    pool.report_failure("http://u:p@host1:8080")
+    pool.report_failure("socks5h://u:p@host2:1080")
+    assert pool.next_proxy() is None
+
+    class _Resp:
+        def __init__(
+            self,
+            status_code: int,
+            text: str = "",
+            url: str = "",
+            location: str = "",
+            content: bytes = b"",
+            content_type: str = "",
+        ) -> None:
+            self.status_code = status_code
+            self.text = text
+            self.url = url
+            self.content = content
+            self.headers: dict[str, str] = {}
+            if location:
+                self.headers["location"] = location
+            if content_type:
+                self.headers["content-type"] = content_type
+
+    ig_live = '<meta property="og:title" content="Direct IG (@igok)"><meta property="og:image" content="https://cdn.ig/1.jpg">'
+    tt_live = '<meta property="og:title" content="Direct TT on TikTok">'
+    fb_prof = '<meta property="og:title" content="Direct FB"><meta property="og:image" content="https://scontent.xx.fbcdn.net/a.jpg">'
+    sess = _FakeSession(
+        [
+            RuntimeError("dead proxy 1"),
+            _Resp(200, text=ig_live, url="https://www.instagram.com/igok/"),
+            _Resp(429),
+            _Resp(301, location="https://www.tiktok.com/@kadusa38"),
+            RuntimeError("dead proxy 2"),
+            _Resp(200, text=tt_live),
+            _Resp(500),
+            _Resp(200, text=fb_prof, url="https://www.facebook.com/profile.php?id=4"),
+            RuntimeError("dead proxy 3"),
+            _Resp(200, content=b"\xff\xd8\xff\xe0img", content_type="image/jpeg"),
+        ]
+    )
+    checker = CurlCffiFacebookChecker(
+        session=sess,  # type: ignore[arg-type]
+        proxies=["p1:8080"],
+        max_retries=2,
+        cache_ttl_seconds=0.0,
+    )
+
+    r_ig = await checker.check("igok", platform=Platform.INSTAGRAM)
+    assert r_ig.outcome == CheckOutcome.LIVE
+    assert sess.calls[0][1]["proxy"] == "http://p1:8080"
+    assert "proxy" not in sess.calls[1][1]
+
+    checker._proxy_pool.report_success("http://p1:8080")  # type: ignore[reportPrivateUsage]
+    r_tt_uid = await checker.check("7046049655025468417", platform=Platform.TIKTOK)
+    assert r_tt_uid.outcome == CheckOutcome.LIVE
+    assert sess.calls[2][1]["proxy"] == "http://p1:8080"
+    assert "proxy" not in sess.calls[3][1]
+
+    checker._proxy_pool.report_success("http://p1:8080")  # type: ignore[reportPrivateUsage]
+    r_tt_user = await checker.check("kadusa38", platform=Platform.TIKTOK)
+    assert r_tt_user.outcome == CheckOutcome.LIVE
+    assert sess.calls[4][1]["proxy"] == "http://p1:8080"
+    assert "proxy" not in sess.calls[5][1]
+
+    checker._proxy_pool.report_success("http://p1:8080")  # type: ignore[reportPrivateUsage]
+    prof = await checker.fetch_profile_info("4", platform=Platform.FACEBOOK)
+    assert prof == ("Direct FB", "https://scontent.xx.fbcdn.net/a.jpg")
+    assert sess.calls[6][1]["proxy"] == "http://p1:8080"
+    assert "proxy" not in sess.calls[7][1]
+
+    checker._proxy_pool.report_success("http://p1:8080")  # type: ignore[reportPrivateUsage]
+    avt = await checker.fetch_avatar_bytes("https://scontent.xx.fbcdn.net/a.jpg")
+    assert avt == b"\xff\xd8\xff\xe0img"
+    assert sess.calls[8][1]["proxy"] == "http://p1:8080"
+    assert "proxy" not in sess.calls[9][1]
+    await checker.close()
