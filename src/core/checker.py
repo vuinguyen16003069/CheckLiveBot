@@ -436,11 +436,8 @@ class CurlCffiFacebookChecker:
             if b"</head>" in buf or b"</HEAD>" in buf or len(buf) >= 262_144:
                 break
             image_idx = max(buf.rfind(b'og:image"'), buf.rfind(b"og:image'"))
-            if (
-                image_idx != -1
-                and (b'og:title"' in buf or b"og:title'" in buf)
-                and b">" in buf[image_idx:]
-            ):
+            title_idx = max(buf.rfind(b'og:title"'), buf.rfind(b"og:title'"))
+            if image_idx != -1 and title_idx != -1 and b">" in buf[max(image_idx, title_idx) :]:
                 break
         return buf.decode("utf-8", errors="ignore")
 
@@ -736,17 +733,26 @@ async def _ig_check(checker: CurlCffiFacebookChecker, username: str) -> UidCheck
     clean = _clean_handle(username)
     url = f"https://www.instagram.com/{clean}/"
     opts, proxy = checker.options(
-        allow_redirects=True, headers={"Accept-Language": "en-US,en;q=0.9"}
+        allow_redirects=True,
+        stream=True,
+        headers={
+            "User-Agent": "WhatsApp/2.23.20.0",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
     )
 
+    response: Any = None
     try:
         async with checker.http_sem:
-            response: Any = await checker.session.get(url, **opts)
-        status = _status(response)
-        final_url = str(getattr(response, "url", url) or url)
-        body = _text(response)
+            response = await checker.profile_session.get(url, **opts)
+            status = _status(response)
+            final_url = str(getattr(response, "url", url) or url)
+            body = await checker.read_head(response) if status == 200 else ""
     except Exception as exc:
         return checker.fail_check(clean, proxy, "ig_check_failed", exc)
+    finally:
+        await _aclose(response)
 
     outcome: CheckOutcome
     detail: str | None

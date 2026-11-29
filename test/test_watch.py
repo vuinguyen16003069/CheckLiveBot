@@ -1627,3 +1627,196 @@ async def test_multi_platform_watch_ig_and_tiktok_uid_and_rename() -> None:
     assert refreshed_tt.username == "kadusa_renamed"
 
     await redis.aclose()
+
+
+def test_watch_domain_multi_platform_cards_notifications_and_xss_safety() -> None:
+    now = datetime.now(UTC)
+    ig_item = WatchItem(
+        id=11,
+        chat_id=1,
+        owner_user_id=2,
+        uid="alice_ig",
+        platform=Platform.INSTAGRAM,
+        username="alice_ig",
+        platform_uid="55481814376",
+        fb_name="Alice <script>&",
+        note="mail@example.com & <b>bold</b>",
+        price="100k",
+        faq="282",
+        status=WatchStatus.LIVE,
+        created_at=now,
+    )
+    card_visible = format_watch_card(ig_item)
+    assert "[IG]" in card_visible
+    assert "55481814376" in card_visible
+    assert "&lt;script&gt;&amp;" in card_visible
+    assert "&lt;b&gt;bold&lt;/b&gt;" in card_visible
+
+    list_msg = format_watch_list(
+        [ig_item], status_filter="ALL", page=1, total_pages=1, total_items=1
+    )
+    assert "mail@\u2060example.\u2060com" in list_msg
+
+    card_hidden = format_watch_card(ig_item.model_copy(update={"is_hidden": True}))
+    assert "<tg-spoiler>" in card_hidden
+
+    live_msg = format_live_notification(ig_item)
+    die_msg = format_die_notification(ig_item)
+    assert "LIVE" in live_msg
+    assert "[IG]" in live_msg
+    assert "DIE" in die_msg
+    assert "[IG]" in die_msg
+
+    welcome = format_welcome_dashboard(WatchStats(total=5, die=2, live=1, done=1, cancelled=1))
+    assert "Facebook, Instagram, TikTok" in welcome
+    assert "<b>5</b>" in welcome
+
+
+@pytest.mark.asyncio
+async def test_watch_service_cross_platform_isolation_done_continue_and_error_resilience() -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    repo = RedisWatchRepository(redis, prefix="iso")
+    lock = RedisLock(redis, prefix="iso")
+
+    class _IsoChecker:
+        def __init__(self) -> None:
+            self.outcomes: dict[tuple[Platform, str], CheckOutcome] = {}
+
+        async def check(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
+            return UidCheckResult(
+                uid=uid, outcome=self.outcomes.get((platform, uid), CheckOutcome.LIVE)
+            )
+
+        async def verify_live(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
+            return await self.check(uid, platform=platform)
+
+        async def fetch_profile_info(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> tuple[str | None, str | None]:
+            return "User", None
+
+        async def fetch_avatar_bytes(self, url: str) -> bytes | None:
+            return None
+
+        async def resolve_uid_from_url(self, url: str) -> str | None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    checker = _IsoChecker()
+    svc = WatchService(repo=repo, checker=checker)
+
+    fb_item = await svc.add_watch(100, 1, "1000999 | fb | 0")
+    tt_item = await svc.add_watch(100, 1, "tt:1000999 | tt | 0")
+    assert fb_item.id != tt_item.id
+    assert fb_item.platform == Platform.FACEBOOK
+    assert tt_item.platform == Platform.TIKTOK
+
+    with pytest.raises(DuplicateWatchError):
+        await svc.add_watch(100, 1, "tt:1000999 | dup | 0")
+
+    await svc.mark_status(100, fb_item.id, WatchStatus.DONE)
+    assert (await svc.get_watch(100, fb_item.id)).status == WatchStatus.DONE
+
+    chat2_tt = await svc.add_watch(200, 2, "tt:1000999 | c2 | 0")
+    checker.outcomes[(Platform.FACEBOOK, "1000999")] = CheckOutcome.DIE
+    checker.outcomes[(Platform.TIKTOK, "1000999")] = CheckOutcome.DIE
+
+    class _PartialFailNotifier(_StubNotifier):
+        async def notify_die(self, item: WatchItem) -> None:
+            if item.chat_id == 100:
+                raise RuntimeError("transient telegram error")
+            await super().notify_die(item)
+
+    notifier = _PartialFailNotifier()
+    scanner = WatcherScanService(repo=repo, checker=checker, lock=lock, notifier=notifier)
+    changed = await scanner.scan_once()
+    assert changed == 1
+    assert (await svc.get_watch(100, fb_item.id)).status == WatchStatus.DONE
+    assert (await svc.get_watch(100, tt_item.id)).status == WatchStatus.LIVE
+    assert (await svc.get_watch(200, chat2_tt.id)).status == WatchStatus.DIE
+
+    resumed = await svc.resume_watch(100, fb_item.id)
+    assert resumed.status == WatchStatus.DIE
+    await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_watch_wizard_callbacks_skip_keep_edit_cancel_and_expired_session() -> None:
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+
+    from src.modules.watch.ui import WizardCallback
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    repo = RedisWatchRepository(redis, prefix="wzcb")
+    checker = _StubChecker({"100055": CheckOutcome.DIE})
+    svc = WatchService(repo=repo, checker=checker)
+    router = create_watch_router(svc)
+    cb_handlers = {h.callback.__name__: h.callback for h in router.callback_query.handlers}
+    cb_wizard = cb_handlers["cb_wizard"]
+
+    storage = MemoryStorage()
+    state = FSMContext(storage=storage, key=StorageKey(bot_id=1, chat_id=50, user_id=50))
+
+    def _make_query() -> MagicMock:
+        q = MagicMock()
+        q.from_user = MagicMock(id=50)
+        q.message = MagicMock(spec=Message)
+        q.message.chat = MagicMock(id=50, type="private")
+        q.message.message_id = 10
+        q.message.photo = None
+        q.message.edit_text = AsyncMock()
+        q.message.edit_caption = AsyncMock()
+        q.message.answer = AsyncMock(return_value=MagicMock(message_id=10))
+        q.answer = AsyncMock()
+        return q
+
+    q_expired = _make_query()
+    await cb_wizard(q_expired, WizardCallback(action="pick_price", value="50k"), state)
+    assert q_expired.answer.call_args.kwargs.get("show_alert") is True
+
+    q_unknown = _make_query()
+    await state.update_data(wizard_draft=DealDraft(uid="100055").model_dump())
+    await cb_wizard(q_unknown, WizardCallback(action="noop"), state)
+    q_unknown.answer.assert_awaited_once()
+
+    q_skip = _make_query()
+    await cb_wizard(q_skip, WizardCallback(action="skip_note"), state)
+    data = await state.get_data()
+    assert data["wizard_draft"]["note"] == "Theo dõi nhanh"
+
+    q_keep = _make_query()
+    await cb_wizard(q_keep, WizardCallback(action="keep_price"), state)
+    assert (await state.get_data())["wizard_draft"]["price"] == "0"
+
+    q_faq = _make_query()
+    await cb_wizard(q_faq, WizardCallback(action="pick_faq", value="282"), state)
+    created = await svc.find_by_uid(50, "100055")
+    assert created is not None
+    assert created.faq == "282"
+
+    q_cancel_new = _make_query()
+    await state.update_data(wizard_draft=DealDraft(uid="100055").model_dump())
+    await cb_wizard(q_cancel_new, WizardCallback(action="cancel"), state)
+    assert "Đã hủy lên kèo" in q_cancel_new.message.edit_text.call_args.args[0]
+
+    q_cancel_edit = _make_query()
+    await state.update_data(
+        wizard_draft=DealDraft(uid="100055", edit_watch_id=created.id, orig_note="old").model_dump()
+    )
+    await cb_wizard(q_cancel_edit, WizardCallback(action="cancel"), state)
+    assert "100055" in q_cancel_edit.message.edit_text.call_args.args[0]
+
+    q_cancel_missing = _make_query()
+    await state.update_data(wizard_draft=DealDraft(uid="100055", edit_watch_id=99999).model_dump())
+    await cb_wizard(q_cancel_missing, WizardCallback(action="cancel"), state)
+    assert "Đã hủy sửa kèo" in q_cancel_missing.message.edit_text.call_args.args[0]
+
+    await redis.aclose()

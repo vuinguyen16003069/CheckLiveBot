@@ -1210,16 +1210,16 @@ def test_ports_profile_url_and_canonical_key_matrix() -> None:
 
     assert canonical_target_key(Platform.FACEBOOK, " 10001 ") == "10001"
     assert canonical_target_key(Platform.INSTAGRAM, " User.Name ") == "ig:user.name"
-    assert canonical_target_key(Platform.TIKTOK, " 7046049655025468417 ") == "tt:7046049655025468417"
+    assert (
+        canonical_target_key(Platform.TIKTOK, " 7046049655025468417 ") == "tt:7046049655025468417"
+    )
 
     assert platform_label(Platform.FACEBOOK) == "Facebook"
     assert platform_label(Platform.INSTAGRAM) == "Instagram"
     assert platform_label(Platform.TIKTOK) == "TikTok"
 
     assert profile_url_for(Platform.FACEBOOK, "4") == "https://www.facebook.com/profile.php?id=4"
-    assert (
-        profile_url_for(Platform.INSTAGRAM, "@Alice") == "https://www.instagram.com/Alice/"
-    )
+    assert profile_url_for(Platform.INSTAGRAM, "@Alice") == "https://www.instagram.com/Alice/"
     assert (
         profile_url_for(Platform.INSTAGRAM, "123", "@real_alice")
         == "https://www.instagram.com/real_alice/"
@@ -1232,9 +1232,7 @@ def test_ports_profile_url_and_canonical_key_matrix() -> None:
         profile_url_for(Platform.TIKTOK, "7046049655025468417")
         == "https://www.tiktok.com/share/user/7046049655025468417"
     )
-    assert (
-        profile_url_for(Platform.TIKTOK, "@kadusa38") == "https://www.tiktok.com/@kadusa38"
-    )
+    assert profile_url_for(Platform.TIKTOK, "@kadusa38") == "https://www.tiktok.com/@kadusa38"
 
 
 @pytest.mark.asyncio
@@ -1300,7 +1298,8 @@ async def test_instagram_check_and_profile_edge_matrix() -> None:
 
     r_err = await checker.check("boom", platform=Platform.INSTAGRAM)
     assert r_err.outcome == CheckOutcome.ERROR
-    assert r_err.detail is not None and "secret" not in r_err.detail
+    assert r_err.detail is not None
+    assert "secret" not in r_err.detail
 
     prof = await checker.fetch_profile_info("puser", platform=Platform.INSTAGRAM)
     assert prof == ("Profile Name", "https://cdn.ig/a.jpg")
@@ -1354,7 +1353,8 @@ async def test_tiktok_uid_and_username_edge_matrix() -> None:
 
     r_uid_err = await checker.check("1004", platform=Platform.TIKTOK)
     assert r_uid_err.outcome == CheckOutcome.ERROR
-    assert r_uid_err.detail is not None and "pw" not in r_uid_err.detail
+    assert r_uid_err.detail is not None
+    assert "pw" not in r_uid_err.detail
 
     assert (await checker.check("u404", platform=Platform.TIKTOK)).detail == "tt_http_404"
     assert (await checker.check("u500", platform=Platform.TIKTOK)).detail == "tt_http_500"
@@ -1362,13 +1362,14 @@ async def test_tiktok_uid_and_username_edge_matrix() -> None:
     r_default = await checker.check("blankname", platform=Platform.TIKTOK)
     assert (r_default.outcome, r_default.platform_uid) == (CheckOutcome.LIVE, "9001")
     assert await checker.fetch_profile_info("blankname", platform=Platform.TIKTOK) == (
-        "@blankname",
+        "on TikTok",
         None,
     )
 
     r_user_err = await checker.check("utimeout", platform=Platform.TIKTOK)
     assert r_user_err.outcome == CheckOutcome.ERROR
-    assert r_user_err.detail is not None and "pw" not in r_user_err.detail
+    assert r_user_err.detail is not None
+    assert "pw" not in r_user_err.detail
 
     chained = await checker.fetch_profile_info("7046049655025468417", platform=Platform.TIKTOK)
     assert chained == ("Kadusa Real", "https://p16-sign.tiktokcdn.com/real.jpg")
@@ -1422,7 +1423,10 @@ async def test_ttl_cache_expiry_and_fb_stream_resolve_boundaries() -> None:
     sess = _FakeSession([split_resp, cap_resp, err_resp])
     checker = CurlCffiFacebookChecker(session=sess)  # type: ignore[arg-type]
 
-    assert await checker.resolve_uid_from_url("https://www.facebook.com/vanity.name") == "1000987654321"
+    assert (
+        await checker.resolve_uid_from_url("https://www.facebook.com/vanity.name")
+        == "1000987654321"
+    )
     assert split_resp.closed is True
     assert await checker.resolve_uid_from_url("https://www.facebook.com/huge") is None
     assert cap_resp.closed is True
@@ -1433,9 +1437,14 @@ async def test_ttl_cache_expiry_and_fb_stream_resolve_boundaries() -> None:
 
 @pytest.mark.asyncio
 async def test_throttling_middleware_prunes_stale_users() -> None:
-    mw = ThrottlingMiddleware(rate_limit_per_minute=5)
-    for uid in range(1, 10_050):
-        mw._hits[uid] = [0.0]  # type: ignore[reportPrivateUsage]
+    from collections import deque
+
+    mw_disabled = ThrottlingMiddleware(limit_per_minute=0)
+    assert mw_disabled.retry_after_seconds(1) == 0
+
+    mw = ThrottlingMiddleware(limit_per_minute=5)
+    for uid in range(1, 2_060):
+        mw._windows[uid] = deque([0.0])  # type: ignore[reportPrivateUsage]
 
     msg = MagicMock(spec=Message)
     msg.from_user = SimpleNamespace(id=999_999)
@@ -1447,4 +1456,4 @@ async def test_throttling_middleware_prunes_stale_users() -> None:
 
     handler = AsyncMock(return_value="ok")
     assert await mw(handler, msg, {}) == "ok"
-    assert len(mw._hits) < 100  # type: ignore[reportPrivateUsage]
+    assert len(mw._windows) < 100  # type: ignore[reportPrivateUsage]

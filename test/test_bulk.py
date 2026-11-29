@@ -884,6 +884,15 @@ async def test_multi_platform_extract_target_and_mixed_bulk() -> None:
         "7046049655025468417",
     )
     assert extract_target("tt:7046049655025468417") == (Platform.TIKTOK, "7046049655025468417")
+    assert extract_target("7046049655025468417") == (Platform.TIKTOK, "7046049655025468417")
+    assert extract_target("https://www.facebook.com/profile.php?id=7046049655025468417") == (
+        Platform.FACEBOOK,
+        "7046049655025468417",
+    )
+    assert extract_targets_from_text("note 7046049655025468417 ok\n100045216769361\n")[0] == [
+        (Platform.TIKTOK, "7046049655025468417"),
+        (Platform.FACEBOOK, "100045216769361"),
+    ]
 
     mixed_text = (
         "10001\n"
@@ -929,3 +938,114 @@ async def test_multi_platform_extract_target_and_mixed_bulk() -> None:
     }
     assert set(notifier.results[0][0]) == {"10001", "tt:kadusa38", "tt:7046049655025468417"}
     assert notifier.results[0][1] == ["ig:vuinguyen16003069"]
+
+
+def test_format_single_check_all_platforms_and_xss_escaping() -> None:
+    from src.modules.bulk.domain import format_single_check
+
+    ig_live = format_single_check(
+        "alice",
+        CheckOutcome.LIVE,
+        fb_name='A <script>&"B"',
+        platform=Platform.INSTAGRAM,
+        username="@alice",
+        platform_uid="55481814376",
+    )
+    assert "[IG]" in ig_live
+    assert "@alice" in ig_live
+    assert "55481814376" in ig_live
+    assert "&lt;script&gt;&amp;&quot;B&quot;" in ig_live
+
+    ig_no_uid = format_single_check("bob", CheckOutcome.DIE, platform=Platform.INSTAGRAM)
+    assert "@bob" in ig_no_uid
+    assert "UID DIE" in ig_no_uid
+
+    tt_both = format_single_check(
+        "7046049655025468417",
+        CheckOutcome.LIVE,
+        fb_name=None,
+        platform=Platform.TIKTOK,
+        username="@kadusa38",
+        platform_uid="7046049655025468417",
+    )
+    assert "[TT]" in tt_both
+    assert "@kadusa38" in tt_both
+    assert "Không công khai" in tt_both
+
+    tt_user_only = format_single_check(
+        "kadusa38", CheckOutcome.ERROR, platform=Platform.TIKTOK, username="kadusa38"
+    )
+    assert "@kadusa38" in tt_user_only
+    assert "LỖI MẠNG" in tt_user_only
+
+    tt_uid_only = format_single_check(
+        "7046049655025468417", CheckOutcome.DIE, platform=Platform.TIKTOK
+    )
+    assert "UID <code>7046049655025468417</code>" in tt_uid_only
+
+
+def test_extract_target_and_targets_adversarial_edge_cases() -> None:
+    from src.modules.bulk.domain import extract_target, extract_targets_from_text
+
+    for invalid in (
+        "",
+        "   ",
+        "https://www.instagram.com/explore/",
+        "https://www.instagram.com/reels/",
+        "https://www.instagram.com/p/DgSHRwVsGf3/",
+        "https://www.instagram.com/accounts/login/",
+        "https://www.tiktok.com/explore",
+        "https://www.tiktok.com/foryou",
+        "ig:123456",
+        "tt:0",
+        "tt:a",
+        "https://evil.com/@user",
+    ):
+        assert extract_target(invalid) is None
+
+    raw = "\ufeffig:user1\r\nhttps://www.instagram.com/user1/\r\ntt:user2\r\ntt:user3\r\n10001\r\n"
+    targets, skipped, truncated = extract_targets_from_text(raw, max_uids=3)
+    assert targets == [
+        (Platform.INSTAGRAM, "user1"),
+        (Platform.TIKTOK, "user2"),
+        (Platform.TIKTOK, "user3"),
+    ]
+    assert skipped == 1
+    assert truncated == 1
+
+
+@pytest.mark.asyncio
+async def test_bulk_service_reserve_cancel_and_mixed_outcomes_integrity() -> None:
+    class _MixedChecker(_StubChecker):
+        async def check(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
+            mapping = {
+                (Platform.FACEBOOK, "10001"): CheckOutcome.LIVE,
+                (Platform.INSTAGRAM, "u_die"): CheckOutcome.DIE,
+                (Platform.TIKTOK, "u_err"): CheckOutcome.ERROR,
+            }
+            return UidCheckResult(uid=uid, outcome=mapping[(platform, uid)])
+
+    svc = BulkCheckService(checker=_MixedChecker({}), concurrency=3, progress_interval_seconds=0.5)
+    assert svc.reserve_chat(777) is True
+    assert svc.reserve_chat(777) is False
+    svc.release_chat(777)
+    assert svc.is_chat_busy(777) is False
+
+    notifier = _StubBulkNotifier()
+    job_id, total, _ = svc.start_bulk_text(
+        chat_id=777,
+        text="10001\nig:u_die\ntt:u_err\n",
+        status_message_id=10,
+        notifier=notifier,
+    )
+    assert total == 3
+    await asyncio.wait_for(notifier.done.wait(), timeout=5.0)
+    live, die, err = notifier.results[0]
+    assert live == ["10001"]
+    assert die == ["ig:u_die"]
+    assert err == ["tt:u_err"]
+    assert svc.cancel_bulk_job(777, job_id) is False
+    assert svc.cancel_bulk_job(777, "nonexistent") is False
+    await svc.close()

@@ -96,6 +96,10 @@ def extract_fb_url(raw: str) -> str | None:
     return text if text.lower().startswith(("http://", "https://")) else f"https://{text}"
 
 
+def _is_tiktok_snowflake_uid(value: str) -> bool:
+    return len(value) == 19 and value[0] in ("6", "7", "8") and value.isascii() and value.isdigit()
+
+
 def extract_uid(raw: str) -> str | None:
     text = raw.strip()
     if not text:
@@ -146,6 +150,9 @@ def extract_target(raw: str) -> tuple[Platform, str] | None:
     ):
         return Platform.TIKTOK, match.group(1)
 
+    if _is_tiktok_snowflake_uid(text):
+        return Platform.TIKTOK, text
+
     uid = extract_uid(text)
     if uid:
         return Platform.FACEBOOK, uid
@@ -170,7 +177,12 @@ def extract_targets_from_text(
         target = extract_target(stripped)
         if target is None:
             token_match = _UID_TOKEN_RE.search(stripped)
-            target = (Platform.FACEBOOK, token_match.group(1)) if token_match else None
+            if token_match:
+                tok = token_match.group(1)
+                target = (
+                    Platform.TIKTOK if _is_tiktok_snowflake_uid(tok) else Platform.FACEBOOK,
+                    tok,
+                )
         if target is None:
             skipped += 1
             continue
