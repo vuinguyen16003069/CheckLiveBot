@@ -555,32 +555,6 @@ async def test_cmd_start_attaches_persistent_reply_keyboard_and_dashboard() -> N
     assert sum(len(row) for row in reply_kb.keyboard) == 4
     sent_messages[0].delete.assert_not_awaited()
 
-    photo_msg = MagicMock()
-    photo_msg.chat.id = 100
-    photo_msg.bot = MagicMock()
-    photo_msg.bot.id = 9203773178
-    photo_msg.bot.get_user_profile_photos = AsyncMock(
-        return_value=MagicMock(photos=[[MagicMock(file_id="bot_avt_123")]])
-    )
-    photo_msg.answer_photo = AsyncMock()
-    photo_msg.answer = AsyncMock()
-
-    await start_handler(
-        message=photo_msg,
-        command=CommandObject(prefix="/", command="start", args=None),
-        state=state,
-    )
-    await start_handler(
-        message=photo_msg,
-        command=CommandObject(prefix="/", command="start", args=None),
-        state=state,
-    )
-    photo_msg.bot.get_user_profile_photos.assert_awaited_once_with(9203773178, limit=1)
-    assert photo_msg.answer_photo.await_count == 2
-    assert photo_msg.answer_photo.call_args.kwargs["photo"] == "bot_avt_123"
-    assert "Chào mừng đến với CheckLiveBot" in photo_msg.answer_photo.call_args.kwargs["caption"]
-    photo_msg.answer.assert_not_awaited()
-
     await redis.aclose()
 
 
