@@ -755,6 +755,7 @@ async def test_checker_inflight_cancel_avatar_limits_and_head_early_stop() -> No
     )
     checker_avt = CurlCffiFacebookChecker(
         proxies=["http://p1:8080"],
+        max_retries=1,
         session=avt_sess,  # type: ignore[arg-type]
     )
     assert await checker_avt.fetch_avatar_bytes("https://scontent.xx.fbcdn.net/big.png") is None
