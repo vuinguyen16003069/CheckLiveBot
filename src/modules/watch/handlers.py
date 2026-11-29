@@ -384,22 +384,6 @@ def create_watch_router(watch_service: WatchService) -> Router:
             await query.answer(f"⏭ Giữ nguyên giá {draft.price}")
             return
 
-        if action == "skip_note":
-            draft.note = (
-                draft.orig_note
-                if draft.edit_watch_id is not None and draft.orig_note
-                else "Theo dõi nhanh"
-            )
-            await _start_wizard(msg, state, draft, step=3, edit_existing=True)
-            await query.answer("⏭ Đã giữ ghi chú." if draft.edit_watch_id else "⏭ Đã bỏ qua ghi chú.")
-            return
-
-        if action == "keep_price":
-            draft.price = draft.orig_price or "0"
-            await _start_wizard(msg, state, draft, step=4, edit_existing=True)
-            await query.answer(f"⏭ Giữ nguyên giá {draft.price}")
-            return
-
         if action == "pick_price":
             draft.price = callback_data.value
             await _start_wizard(msg, state, draft, step=4, edit_existing=True)

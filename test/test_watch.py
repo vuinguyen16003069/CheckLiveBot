@@ -281,7 +281,12 @@ def test_ui_keyboards_list_formats_and_wizard_recovery() -> None:
     edit_draft = DealDraft(uid="10001", edit_watch_id=7)
     assert "SỬA KÈO #7" in format_wizard_step(2, edit_draft)
     assert "Bước 1/3" in format_wizard_step(2, edit_draft)
-    assert len(build_wizard_keyboard(step=2, min_step=2).inline_keyboard[0]) == 1
+    assert [
+        b.text for b in build_wizard_keyboard(step=2, min_step=2, is_edit=True).inline_keyboard[0]
+    ] == [
+        "⏭ Giữ nguyên",
+        "❌ Hủy",
+    ]
 
 
 @pytest.mark.asyncio
@@ -1525,13 +1530,13 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     from src.core.checker import CurlCffiFacebookChecker
 
     kb2_new = build_wizard_keyboard(step=2, is_edit=False)
-    assert kb2_new.inline_keyboard[0][0].text == "⏭ Bỏ qua"
+    assert [b.text for b in kb2_new.inline_keyboard[0]] == ["⬅️ Quay lại", "⏭ Bỏ qua", "❌ Hủy"]
     kb2_edit = build_wizard_keyboard(step=2, min_step=2, is_edit=True)
-    assert kb2_edit.inline_keyboard[0][0].text == "⏭ Giữ nguyên"
+    assert [b.text for b in kb2_edit.inline_keyboard[0]] == ["⏭ Giữ nguyên", "❌ Hủy"]
     kb3_edit = build_wizard_keyboard(step=3, min_step=2, is_edit=True)
-    assert any(b.text == "⏭ Giữ nguyên" for row in kb3_edit.inline_keyboard for b in row)
+    assert [b.text for b in kb3_edit.inline_keyboard[1]] == ["⬅️ Quay lại", "⏭ Giữ nguyên", "❌ Hủy"]
     kb4_new = build_wizard_keyboard(step=4, is_edit=False)
-    assert any(b.text == "⏭ Bỏ qua" for row in kb4_new.inline_keyboard for b in row)
+    assert [b.text for b in kb4_new.inline_keyboard[1]] == ["⬅️ Quay lại", "⏭ Bỏ qua", "❌ Hủy"]
     assert "hiện tại: <i>Note cũ</i>" in format_wizard_step(
         2, DealDraft(uid="10001", orig_note="Note cũ", edit_watch_id=5)
     )

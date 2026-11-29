@@ -76,14 +76,12 @@ def build_wizard_keyboard(
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     skip_label = "⏭ Giữ nguyên" if is_edit else "⏭ Bỏ qua"
+    skip_btn: InlineKeyboardButton | None = None
+
     if step == 2:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=skip_label,
-                    callback_data=WizardCallback(action="skip_note").pack(),
-                )
-            ]
+        skip_btn = InlineKeyboardButton(
+            text=skip_label,
+            callback_data=WizardCallback(action="skip_note").pack(),
         )
     elif step == 3:
         rows.append(
@@ -102,13 +100,9 @@ def build_wizard_keyboard(
             ]
         )
         if is_edit:
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text="⏭ Giữ nguyên",
-                        callback_data=WizardCallback(action="keep_price").pack(),
-                    )
-                ]
+            skip_btn = InlineKeyboardButton(
+                text="⏭ Giữ nguyên",
+                callback_data=WizardCallback(action="keep_price").pack(),
             )
     elif step == 4:
         rows.append(
@@ -127,13 +121,9 @@ def build_wizard_keyboard(
                 ),
             ]
         )
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=skip_label,
-                    callback_data=WizardCallback(action="skip_faq").pack(),
-                )
-            ]
+        skip_btn = InlineKeyboardButton(
+            text=skip_label,
+            callback_data=WizardCallback(action="skip_faq").pack(),
         )
 
     nav_row: list[InlineKeyboardButton] = []
@@ -144,6 +134,8 @@ def build_wizard_keyboard(
                 callback_data=WizardCallback(action="prev", value=str(step - 1)).pack(),
             )
         )
+    if skip_btn is not None:
+        nav_row.append(skip_btn)
     nav_row.append(
         InlineKeyboardButton(
             text="❌ Hủy",
