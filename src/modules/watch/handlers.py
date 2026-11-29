@@ -372,6 +372,8 @@ class TelegramWatchNotifier:
 
 def create_watch_router(watch_service: WatchService) -> Router:
     router = Router(name="watch")
+    bot_avatar_file_id: str | None = None
+    bot_avatar_checked = False
     cached_bot_username: str | None = None
     bot_username_loaded = False
 
@@ -436,11 +438,30 @@ def create_watch_router(watch_service: WatchService) -> Router:
             )
             return
 
+        nonlocal bot_avatar_file_id, bot_avatar_checked
         stats = await watch_service.get_stats(message.chat.id)
-        await message.answer(
-            format_welcome_dashboard(stats),
-            reply_markup=build_reply_keyboard(),
-        )
+        welcome_text = format_welcome_dashboard(stats)
+        reply_kb = build_reply_keyboard()
+        bot = message.bot
+        if bot is not None and isinstance(getattr(bot, "id", None), int):
+            if not bot_avatar_checked:
+                bot_avatar_checked = True
+                with contextlib.suppress(Exception):
+                    photos = await bot.get_user_profile_photos(bot.id, limit=1)
+                    if photos.photos and photos.photos[0]:
+                        bot_avatar_file_id = photos.photos[0][-1].file_id
+            if bot_avatar_file_id:
+                try:
+                    await message.answer_photo(
+                        photo=bot_avatar_file_id,
+                        caption=welcome_text,
+                        reply_markup=reply_kb,
+                    )
+                    return
+                except TelegramBadRequest:
+                    bot_avatar_file_id = None
+                    bot_avatar_checked = False
+        await message.answer(welcome_text, reply_markup=reply_kb)
 
     @router.message(Command("help"))
     async def cmd_help(message: Message, state: FSMContext) -> None:
