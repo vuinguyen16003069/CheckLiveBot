@@ -140,7 +140,7 @@ async def run_bot(settings: Settings) -> None:
             [
                 BotCommand(command="start", description="Mở bảng điều khiển & bàn phím nhanh"),
                 BotCommand(command="check", description="Kiểm tra nhanh 1 UID hoặc link FB"),
-                BotCommand(command="add", description="Lên kèo theo dõi DIE → LIVE"),
+                BotCommand(command="add", description="Lên kèo theo dõi (DIE ↔ LIVE đến khi Done)"),
                 BotCommand(command="list", description="Danh sách kèo (chạm UID xem chi tiết)"),
                 BotCommand(command="stats", description="Thống kê số lượng kèo"),
                 BotCommand(command="help", description="Hướng dẫn sử dụng"),
@@ -163,9 +163,12 @@ async def run_bot(settings: Settings) -> None:
         await dp.start_polling(bot)
     finally:
         watcher_stop.set()
-        watcher_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await watcher_task
+        try:
+            await asyncio.wait_for(watcher_task, timeout=5.0)
+        except (TimeoutError, asyncio.CancelledError):
+            watcher_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher_task
         await bulk_service.close()
         await checker.close()
         await bot.session.close()

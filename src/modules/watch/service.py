@@ -116,6 +116,7 @@ class DuplicateWatchError(ValueError):
 
 class WatchNotifierPort(Protocol):
     async def notify_live(self, item: WatchItem) -> None: ...
+    async def notify_die(self, item: WatchItem) -> None: ...
 
 
 class RedisWatchRepository:
@@ -165,7 +166,8 @@ class RedisWatchRepository:
             status=status,
             created_at=now,
             last_checked_at=now,
-            live_detected_at=now if status == WatchStatus.LIVE else None,
+            live_detected_at=None,
+            die_detected_at=None,
             completed_at=now if status in (WatchStatus.DONE, WatchStatus.CANCELLED) else None,
         )
         created_score = now.timestamp()
@@ -175,7 +177,7 @@ class RedisWatchRepository:
         chat_key = self._k(f"watches:chat:{chat_id}")
         status_key = self._k(f"watches:chat:{chat_id}:status:{status.value}")
         uid_key = self._k(f"chat_uid:{chat_id}")
-        die_key = self._k("watches:die")
+        active_key = self._k("watches:active")
         async with self._redis.pipeline(transaction=True) as pipe:
             if self._policy.seq_ttl_seconds > 0:
                 pipe.expire(seq_key, self._policy.seq_ttl_seconds)
@@ -186,9 +188,9 @@ class RedisWatchRepository:
             pipe.expire(status_key, item_ttl)
             pipe.hset(uid_key, uid, str(watch_id))
             pipe.expire(uid_key, container_ttl)
-            if status == WatchStatus.DIE:
-                pipe.sadd(die_key, str(watch_id))
-                pipe.expire(die_key, self._policy.die_ttl_seconds)
+            if status in (WatchStatus.DIE, WatchStatus.LIVE):
+                pipe.sadd(active_key, str(watch_id))
+                pipe.expire(active_key, container_ttl)
             await pipe.execute()
         return item
 
@@ -240,6 +242,7 @@ class RedisWatchRepository:
         chat_key = self._k(f"watches:chat:{item.chat_id}")
         status_key = self._k(f"watches:chat:{item.chat_id}:status:{item.status.value}")
         uid_key = self._k(f"chat_uid:{item.chat_id}")
+        active_key = self._k("watches:active")
         die_key = self._k("watches:die")
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.set(self._k(f"watch:{item.id}"), item.model_dump_json(), ex=item_ttl)
@@ -254,10 +257,12 @@ class RedisWatchRepository:
             if previous_status is not None:
                 pipe.zadd(status_key, {str(item.id): status_score})
             pipe.expire(status_key, status_ttl)
-            if item.status == WatchStatus.DIE:
-                pipe.sadd(die_key, str(item.id))
-                pipe.expire(die_key, self._policy.die_ttl_seconds)
+            if item.status in (WatchStatus.DIE, WatchStatus.LIVE):
+                pipe.sadd(active_key, str(item.id))
+                pipe.expire(active_key, container_ttl)
+                pipe.srem(die_key, str(item.id))
             else:
+                pipe.srem(active_key, str(item.id))
                 pipe.srem(die_key, str(item.id))
             await pipe.execute()
         return item
@@ -270,6 +275,7 @@ class RedisWatchRepository:
                 self._k(f"watches:chat:{item.chat_id}:status:{item.status.value}"),
                 str(item.id),
             )
+            pipe.srem(self._k("watches:active"), str(item.id))
             pipe.srem(self._k("watches:die"), str(item.id))
             pipe.hdel(self._k(f"chat_uid:{item.chat_id}"), item.uid)
             await pipe.execute()
@@ -283,9 +289,21 @@ class RedisWatchRepository:
             _, count = await pipe.execute()
         return int(count)
 
-    async def list_die_items(self) -> list[WatchItem]:
-        die_key = self._k("watches:die")
-        ids = list(cast(set[str], await self._redis.smembers(die_key)))
+    async def count_active_watches(self, chat_id: int, *, now: datetime | None = None) -> int:
+        die_key = self._k(f"watches:chat:{chat_id}:status:DIE")
+        live_key = self._k(f"watches:chat:{chat_id}:status:LIVE")
+        async with self._redis.pipeline(transaction=False) as pipe:
+            pipe.zremrangebyscore(die_key, "-inf", self._policy.cutoff_ts(WatchStatus.DIE, now))
+            pipe.zremrangebyscore(live_key, "-inf", self._policy.cutoff_ts(WatchStatus.LIVE, now))
+            pipe.zcard(die_key)
+            pipe.zcard(live_key)
+            _, _, die_count, live_count = await pipe.execute()
+        return int(die_count) + int(live_count)
+
+    async def list_active_items(self) -> list[WatchItem]:
+        active_key = self._k("watches:active")
+        legacy_die_key = self._k("watches:die")
+        ids = list(cast(set[str], await self._redis.sunion([active_key, legacy_die_key])))
         if not ids:
             return []
         raws = await self._redis.mget([self._k(f"watch:{wid}") for wid in ids])
@@ -296,13 +314,19 @@ class RedisWatchRepository:
                 stale_ids.append(wid)
                 continue
             item = WatchItem.model_validate_json(raw)
-            if item.status == WatchStatus.DIE:
+            if item.status in (WatchStatus.DIE, WatchStatus.LIVE):
                 items.append(item)
             else:
                 stale_ids.append(wid)
         if stale_ids:
-            await self._redis.srem(die_key, *stale_ids)
+            async with self._redis.pipeline(transaction=False) as pipe:
+                pipe.srem(active_key, *stale_ids)
+                pipe.srem(legacy_die_key, *stale_ids)
+                await pipe.execute()
         return items
+
+    async def list_die_items(self) -> list[WatchItem]:
+        return [it for it in await self.list_active_items() if it.status == WatchStatus.DIE]
 
     async def list_chat_items(
         self,
@@ -483,9 +507,9 @@ class WatchService:
                     raise DuplicateWatchError(existing_now)
                 raise ValueError("UID này đang được xử lý, vui lòng thử lại sau giây lát.")
 
-        async def _count_die() -> int:
+        async def _count_active() -> int:
             if self._max_active_per_chat > 0:
-                return await self._repo.count_active_die(chat_id)
+                return await self._repo.count_active_watches(chat_id)
             return 0
 
         # Run Redis pre-checks, live Facebook check, and profile head stream concurrently
@@ -493,7 +517,7 @@ class WatchService:
         try:
             existing, active_count, is_hidden, res = await asyncio.gather(
                 self._repo.find_by_uid(chat_id, parsed.uid),
-                _count_die(),
+                _count_active(),
                 self._repo.get_chat_hidden(chat_id),
                 self._checker.check(parsed.uid),
             )
@@ -509,7 +533,7 @@ class WatchService:
                 with contextlib.suppress(asyncio.CancelledError):
                     await profile_task
                 raise ValueError(
-                    f"Chat đã đạt giới hạn {self._max_active_per_chat} kèo DIE đang theo dõi."
+                    f"Chat đã đạt giới hạn {self._max_active_per_chat} kèo đang theo dõi."
                 )
 
             initial_status = (
@@ -655,8 +679,19 @@ class WatchService:
         elif new_status == WatchStatus.DIE:
             item.last_checked_at = now
             item.live_detected_at = None
+            item.die_detected_at = None
+            item.completed_at = None
+        elif new_status == WatchStatus.LIVE:
+            item.last_checked_at = now
+            item.die_detected_at = None
             item.completed_at = None
         return await self._repo.update(item, previous_status=prev)
+
+    async def resume_watch(self, chat_id: int, watch_id: int) -> WatchItem:
+        item = await self._require_owned(chat_id, watch_id)
+        res = await self._checker.check(item.uid)
+        next_status = WatchStatus.LIVE if res.outcome == CheckOutcome.LIVE else WatchStatus.DIE
+        return await self.mark_status(chat_id, watch_id, next_status)
 
 
 class WatcherScanService:
@@ -678,7 +713,7 @@ class WatcherScanService:
         self._notify_lock_ttl_seconds = max(30, notify_lock_ttl_seconds)
 
     async def scan_once(self) -> int:
-        items = await self._repo.list_die_items()
+        items = await self._repo.list_active_items()
         if not items:
             return 0
 
@@ -689,6 +724,7 @@ class WatcherScanService:
 
         sem = asyncio.Semaphore(self._concurrency)
         hidden_by_chat: dict[int, bool] = {}
+        error_count = 0
 
         async def _get_hidden(chat_id: int) -> bool:
             if chat_id not in hidden_by_chat:
@@ -696,28 +732,42 @@ class WatcherScanService:
             return hidden_by_chat[chat_id]
 
         async def _scan_uid(uid: str, uid_items: list[WatchItem]) -> int:
+            nonlocal error_count
             try:
                 async with sem:
                     res = await self._checker.check(uid)
-                if res.outcome != CheckOutcome.LIVE:
-                    # Skip redundant Redis writes when item is still DIE or ERROR
+                if res.outcome == CheckOutcome.ERROR:
+                    error_count += 1
                     return 0
 
-                # Layer-2 double verification outside semaphore so verify_delay never blocks DIE scans
+                expected_status = (
+                    WatchStatus.LIVE if res.outcome == CheckOutcome.LIVE else WatchStatus.DIE
+                )
+                changed_items = [it for it in uid_items if it.status != expected_status]
+                if not changed_items:
+                    # Skip redundant Redis writes when status has not changed
+                    return 0
+
+                # Layer-2 double verification outside semaphore so verify_delay never blocks scans
                 verified = await self._checker.verify_live(uid)
-                if verified.outcome != CheckOutcome.LIVE:
+                if verified.outcome != res.outcome:
                     logger.info(
-                        "watcher_double_verify_rejected uid=%s watch_ids=%s second_outcome=%s",
+                        "watcher_double_verify_rejected uid=%s target=%s watch_ids=%s second_outcome=%s",
                         uid,
-                        [it.id for it in uid_items],
+                        res.outcome.value,
+                        [it.id for it in changed_items],
                         verified.outcome.value,
                     )
                     return 0
-                fb_name, avatar_url = await self._checker.fetch_profile_info(uid)
+
+                fb_name: str | None = None
+                avatar_url: str | None = None
+                if res.outcome == CheckOutcome.LIVE:
+                    fb_name, avatar_url = await self._checker.fetch_profile_info(uid)
 
                 now = datetime.now(UTC)
                 count = 0
-                for item in uid_items:
+                for item in changed_items:
                     lock_key = f"notify:{item.id}"
                     locked = await self._lock.acquire_lock(
                         lock_key,
@@ -726,19 +776,30 @@ class WatcherScanService:
                     if not locked:
                         continue
                     latest = await self._repo.get(item.id)
-                    if latest is None or latest.status != WatchStatus.DIE:
+                    if (
+                        latest is None
+                        or latest.status not in (WatchStatus.DIE, WatchStatus.LIVE)
+                        or latest.status == expected_status
+                    ):
                         await self._lock.release_lock(lock_key)
                         continue
+                    prev_status = latest.status
                     latest.last_checked_at = now
-                    latest.status = WatchStatus.LIVE
-                    latest.live_detected_at = now
-                    if fb_name:
-                        latest.fb_name = fb_name
-                    if avatar_url:
-                        latest.avatar_url = avatar_url
+                    latest.status = expected_status
+                    if expected_status == WatchStatus.LIVE:
+                        latest.live_detected_at = now
+                        if fb_name:
+                            latest.fb_name = fb_name
+                        if avatar_url:
+                            latest.avatar_url = avatar_url
+                    else:
+                        latest.die_detected_at = now
                     latest.is_hidden = await _get_hidden(latest.chat_id)
                     try:
-                        await self._notifier.notify_live(latest)
+                        if expected_status == WatchStatus.LIVE:
+                            await self._notifier.notify_live(latest)
+                        else:
+                            await self._notifier.notify_die(latest)
                     except Exception as exc:
                         logger.warning(
                             "watcher_notify_failed watch_id=%s chat_id=%s error=%s",
@@ -748,10 +809,11 @@ class WatcherScanService:
                         )
                         await self._lock.release_lock(lock_key)
                         continue
-                    await self._repo.update(latest, previous_status=WatchStatus.DIE)
+                    await self._repo.update(latest, previous_status=prev_status)
                     count += 1
                 return count
             except Exception as exc:
+                error_count += 1
                 logger.warning("watcher_scan_uid_error uid=%s error=%s", uid, exc)
                 return 0
 
@@ -759,6 +821,12 @@ class WatcherScanService:
             *(_scan_uid(uid, uid_items) for uid, uid_items in grouped.items())
         )
         notified = sum(results)
+        if error_count > 0:
+            logger.warning(
+                "watcher_scan_errors errors=%s unique_uids=%s",
+                error_count,
+                len(grouped),
+            )
         if notified > 0:
             logger.info(
                 "watcher_scan_notified count=%s scanned=%s unique_uids=%s",

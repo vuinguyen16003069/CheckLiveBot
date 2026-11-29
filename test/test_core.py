@@ -73,7 +73,7 @@ def test_settings_logging_and_redis_client_config() -> None:
     tls_client = create_redis_client("redis://default:pwd@demo-123.upstash.io:6379")
     assert plain_client.connection_pool.connection_kwargs["socket_connect_timeout"] == 5
     assert plain_client.connection_pool.connection_kwargs["socket_timeout"] == 10
-    assert tls_client.connection_pool.connection_kwargs["ssl_cert_reqs"] is None
+    assert tls_client.connection_pool.connection_kwargs["ssl_cert_reqs"] == "required"
 
     setup_logging("INFO", "console")
     setup_logging("WARNING", "json")
@@ -674,7 +674,7 @@ async def test_runtime_run_bot_validates_token_and_closes_redis_on_ping_error(
     fake_redis.ping = AsyncMock(side_effect=ConnectionError("redis down"))
     fake_redis.aclose = AsyncMock()
 
-    def _fake_client(_url: str) -> AsyncMock:
+    def _fake_client(_url: str, **_kw: Any) -> AsyncMock:
         return fake_redis
 
     monkeypatch.setattr("src.core.runtime.create_redis_client", _fake_client)
@@ -696,6 +696,7 @@ async def test_runtime_run_bot_full_lifecycle_and_clean_shutdown(
     fake_redis.ping = AsyncMock(return_value=True)
     fake_redis.aclose = AsyncMock()
     fake_redis.smembers = AsyncMock(return_value=set())
+    fake_redis.sunion = AsyncMock(return_value=set())
 
     fake_bot = MagicMock()
     fake_bot.set_my_commands = AsyncMock()
@@ -711,7 +712,7 @@ async def test_runtime_run_bot_full_lifecycle_and_clean_shutdown(
     fake_checker = MagicMock()
     fake_checker.close = AsyncMock()
 
-    def _fake_redis_client(_url: str) -> AsyncMock:
+    def _fake_redis_client(_url: str, **_kw: Any) -> AsyncMock:
         return fake_redis
 
     def _fake_bot_factory(**_kw: Any) -> MagicMock:

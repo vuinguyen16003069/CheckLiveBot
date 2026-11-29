@@ -42,13 +42,25 @@ class BulkCheckService:
         self._progress_interval = max(0.5, progress_interval_seconds)
         self._tasks: set[asyncio.Task[Any]] = set()
         self._jobs: dict[str, tuple[int, int, asyncio.Task[Any]]] = {}
+        self._reserved_chats: set[int] = set()
 
     @property
     def max_bulk_uids(self) -> int:
         return self._max_bulk_uids
 
     def is_chat_busy(self, chat_id: int) -> bool:
-        return any(cid == chat_id for cid, _, _ in self._jobs.values())
+        return chat_id in self._reserved_chats or any(
+            cid == chat_id for cid, _, _ in self._jobs.values()
+        )
+
+    def reserve_chat(self, chat_id: int) -> bool:
+        if self.is_chat_busy(chat_id):
+            return False
+        self._reserved_chats.add(chat_id)
+        return True
+
+    def release_chat(self, chat_id: int) -> None:
+        self._reserved_chats.discard(chat_id)
 
     def get_job_owner(self, job_id: str) -> int | None:
         entry = self._jobs.get(job_id)

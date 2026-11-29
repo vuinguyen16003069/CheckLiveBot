@@ -172,13 +172,10 @@ def build_watch_keyboard(
         else None
     )
 
-    if item.status == WatchStatus.DIE:
-        rows.append([_btn("❌ Hủy kèo", "cancel"), _btn("🗑 Xóa", "delete")])
-        footer: list[InlineKeyboardButton] = [_btn("✏️ Sửa", "edit")]
-    elif item.status == WatchStatus.LIVE:
-        rows.append([_btn("❌ Hủy kèo", "cancel"), _btn("✅ Done kèo", "done")])
+    if item.status in (WatchStatus.DIE, WatchStatus.LIVE):
+        rows.append([_btn("✅ Done kèo", "done"), _btn("❌ Hủy kèo", "cancel")])
         rows.append([_btn("✏️ Sửa", "edit"), _btn("🗑 Xóa", "delete")])
-        footer = [_btn("🔄 Tiếp tục theo dõi", "continue")]
+        footer: list[InlineKeyboardButton] = []
     elif item.status == WatchStatus.DONE:
         rows.append([_btn("🔄 Tiếp tục theo dõi", "continue"), _btn("✏️ Sửa", "edit")])
         rows.append([_btn("❌ Hủy kèo", "cancel"), _btn("🗑 Xóa", "delete")])

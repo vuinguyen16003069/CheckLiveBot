@@ -15,6 +15,7 @@ from src.modules.watch.domain import (
     WatchItem,
     WatchStats,
     WatchStatus,
+    format_die_notification,
     format_duration,
     format_live_notification,
     format_watch_card,
@@ -85,9 +86,13 @@ class _StubChecker:
 class _StubNotifier:
     def __init__(self) -> None:
         self.notified: list[WatchItem] = []
+        self.notified_die: list[WatchItem] = []
 
     async def notify_live(self, item: WatchItem) -> None:
         self.notified.append(item)
+
+    async def notify_die(self, item: WatchItem) -> None:
+        self.notified_die.append(item)
 
 
 def test_parse_add_line_duration_and_card_formatting() -> None:
@@ -249,14 +254,15 @@ def test_ui_keyboards_list_formats_and_wizard_recovery() -> None:
         "🙈 Ẩn thông tin",
         "🐵 Hiện thông tin",
     ]
-    assert [btn.text for btn in die_kb.inline_keyboard[1]] == ["❌ Hủy kèo", "🗑 Xóa"]
-    assert [btn.text for btn in die_kb.inline_keyboard[2]] == ["✏️ Sửa", "🔙 Về danh sách"]
+    assert [btn.text for btn in die_kb.inline_keyboard[1]] == ["✅ Done kèo", "❌ Hủy kèo"]
+    assert [btn.text for btn in die_kb.inline_keyboard[2]] == ["✏️ Sửa", "🗑 Xóa"]
+    assert [btn.text for btn in die_kb.inline_keyboard[3]] == ["🔙 Về danh sách"]
 
     live_item = sample_item.model_copy(update={"status": WatchStatus.LIVE})
     live_kb = build_watch_keyboard(live_item)
     live_texts = [btn.text for row in live_kb.inline_keyboard for btn in row]
     assert "✏️ Sửa" in live_texts
-    assert "🔄 Tiếp tục theo dõi" in live_texts
+    assert "🔄 Tiếp tục theo dõi" not in live_texts
     assert "✅ Done kèo" in live_texts
 
     done_kb = build_watch_keyboard(sample_item.model_copy(update={"status": WatchStatus.DONE}))
@@ -291,8 +297,8 @@ async def test_watch_duplicate_rejection_cap_and_delete() -> None:
         await svc.add_watch(100, 1, "100099 | Khách mới | 50k")
     assert exc_info.value.existing.id == item1.id
 
-    # Active DIE cap enforced at 1
-    with pytest.raises(ValueError, match="đạt giới hạn 1 kèo DIE"):
+    # Active watch cap enforced at 1
+    with pytest.raises(ValueError, match="đạt giới hạn 1 kèo đang theo dõi"):
         await svc.add_watch(100, 1, "100100 | Bị chặn cap | 10k")
 
     # Deleting frees the cap and unlocks UID for re-adding
@@ -452,7 +458,7 @@ async def test_tiered_ttl_policy_lazy_prune_reopen_and_chat_uid_compaction() -> 
     # Container keys MUST stay at max watch TTL (90d), never shortened to 14d by CANCELLED
     assert 89 * 86400 < await redis.ttl("test:watches:chat:100") <= 90 * 86400
     assert 89 * 86400 < await redis.ttl("test:chat_uid:100") <= 90 * 86400
-    assert 89 * 86400 < await redis.ttl("test:watches:die") <= 90 * 86400
+    assert 89 * 86400 < await redis.ttl("test:watches:active") <= 90 * 86400
     assert 13 * 86400 < await redis.ttl("test:watches:chat:100:status:CANCELLED") <= 14 * 86400
 
     # Old DIE (created 85 days ago) turning LIVE gets a fresh 60d from live_detected_at
@@ -586,6 +592,9 @@ async def test_watcher_isolates_transient_notify_failure_and_recheck_uses_lock()
         async def notify_live(self, item: WatchItem) -> None:
             if item.chat_id == 100 and self.fail_chat_100:
                 raise RuntimeError("transient telegram timeout")
+            self.notified.append(item.chat_id)
+
+        async def notify_die(self, item: WatchItem) -> None:
             self.notified.append(item.chat_id)
 
     notifier = _FlakyNotifier()
@@ -953,9 +962,10 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
         status=WatchStatus.LIVE,
     )
     await redis.sadd("edge:watches:die", "999999", str(live_item.id))
-    die_items = await repo.list_die_items()
-    assert [i.id for i in die_items] == [item.id]
-    assert await redis.smembers("edge:watches:die") == {str(item.id)}
+    active_items = await repo.list_active_items()
+    assert {i.id for i in active_items} == {item.id, live_item.id}
+    assert await redis.smembers("edge:watches:active") == {str(item.id), str(live_item.id)}
+    assert "999999" not in await redis.smembers("edge:watches:die")
 
     # Expire watch:{id} -> find_by_uid and find_by_uid_with_hidden prune stale chat_uid hash
     await redis.delete(f"edge:watch:{item.id}")
@@ -988,7 +998,11 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
             return await super().fetch_profile_info(uid)
 
     fail_checker = _FailingChecker(
-        {"100080": CheckOutcome.DIE, "100081": CheckOutcome.DIE},
+        {
+            "100002": CheckOutcome.LIVE,
+            "100080": CheckOutcome.DIE,
+            "100081": CheckOutcome.DIE,
+        },
         verify_mapping={"100080": (CheckOutcome.DIE, None)},
     )
     svc = WatchService(repo=repo, checker=fail_checker, max_active_per_chat=0)
@@ -1194,6 +1208,9 @@ async def test_watch_hardening_scan_race_all_ttl_length_caps_and_group_auth() ->
         async def notify_live(self, item: WatchItem) -> None:
             self.notified.append(item.id)
 
+        async def notify_die(self, item: WatchItem) -> None:
+            self.notified.append(item.id)
+
     notifier = _FakeNotifier()
     scanner = WatcherScanService(
         repo=repo,
@@ -1368,5 +1385,139 @@ async def test_strict_watch_concurrency_ttl_validation_url_add_and_wizard_caps()
         msg.answer.assert_awaited_once()
         assert expected_limit in msg.answer.call_args.args[0]
         state.set_state.assert_not_awaited()
+
+    await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> None:
+    from src.core.checker import ProxyPool
+    from src.modules.bulk.service import BulkCheckService
+    from src.modules.watch.handlers import _answer_watch_card  # type: ignore[reportPrivateUsage]
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    repo = RedisWatchRepository(redis, prefix="cont")
+    lock = RedisLock(redis, prefix="cont")
+    checker = _StubChecker({"300001": CheckOutcome.LIVE, "300002": CheckOutcome.DIE})
+    svc = WatchService(repo=repo, checker=checker, lock=lock)
+
+    # 1. Adding a LIVE UID immediately enters watches:active without live_detected_at
+    live_watch = await svc.add_watch(10, 1, "300001 | Via chính | 0 | 583 toàn vẹn")
+    assert live_watch.status == WatchStatus.LIVE
+    assert live_watch.live_detected_at is None
+    assert live_watch.die_detected_at is None
+    assert live_watch.fb_name == "Trang Linh"
+    assert "Tiến trình:" not in format_watch_card(live_watch)
+    assert "<b>UID</b> <code>300001</code> - <b>LIVE</b>" in format_watch_card(live_watch)
+    assert [it.id for it in await repo.list_active_items()] == [live_watch.id]
+
+    # 2. Scanner ignores unchanged LIVE, rejects false DIE on double verify, notifies confirmed DIE
+    notifier = _StubNotifier()
+    scanner = WatcherScanService(repo=repo, checker=checker, lock=lock, notifier=notifier)
+    assert await scanner.scan_once() == 0
+
+    checker.mapping["300001"] = CheckOutcome.DIE
+    checker.verify_mapping["300001"] = (CheckOutcome.LIVE, "Still Live")
+    assert await scanner.scan_once() == 0
+    assert notifier.notified_die == []
+
+    checker.verify_mapping["300001"] = (CheckOutcome.DIE, None)
+    assert await scanner.scan_once() == 1
+    assert len(notifier.notified_die) == 1
+    died = await svc.get_watch(10, live_watch.id)
+    assert died.status == WatchStatus.DIE
+    assert died.die_detected_at is not None
+    # Still actively watched until Done!
+    assert [it.id for it in await repo.list_active_items()] == [live_watch.id]
+    die_card = format_die_notification(died)
+    assert "🔔 THÔNG BÁO TÀI KHOẢN ĐÃ DIE!" in die_card
+    assert "đã DIE" in die_card
+    assert "583 toàn vẹn → DIE ❌" in die_card
+    assert "Tiến trình:" not in die_card
+
+    # 3. Flipping back DIE -> LIVE notifies again once notify lock expires
+    await redis.delete(f"cont:lock:notify:{live_watch.id}")
+    checker.mapping["300001"] = CheckOutcome.LIVE
+    checker.verify_mapping["300001"] = (CheckOutcome.LIVE, "Trang Linh")
+    assert await scanner.scan_once() == 1
+    assert len(notifier.notified) == 1
+    revived = await svc.get_watch(10, live_watch.id)
+    assert revived.status == WatchStatus.LIVE
+    assert revived.live_detected_at is not None
+    live_card = format_live_notification(revived)
+    assert "🔔 THÔNG BÁO TÀI KHOẢN ĐÃ LIVE!" in live_card
+    assert "583 toàn vẹn → LIVE ✅" in live_card
+    assert "Tiến trình:" not in live_card
+
+    # 4. Marking DONE stops scanning; resume_watch re-checks and re-activates
+    await svc.mark_status(10, live_watch.id, WatchStatus.DONE)
+    assert await repo.list_active_items() == []
+    resumed = await svc.resume_watch(10, live_watch.id)
+    assert resumed.status == WatchStatus.LIVE
+    assert [it.id for it in await repo.list_active_items()] == [live_watch.id]
+
+    # 5. Legacy watches:die compatibility (items in old set are still scanned via SUNION)
+    legacy = await repo.create(
+        chat_id=10,
+        owner_user_id=1,
+        uid="300002",
+        note="Legacy",
+        price="0",
+        faq="",
+        status=WatchStatus.DIE,
+    )
+    await redis.srem("cont:watches:active", str(legacy.id))
+    await redis.sadd("cont:watches:die", str(legacy.id))
+    assert legacy.id in {it.id for it in await repo.list_active_items()}
+
+    # 6. Cached avatar_file_id in _answer_watch_card sends directly without calling fetch_avatar_bytes
+    cached_item = revived.model_copy(update={"avatar_file_id": "cached_fid_123"})
+    fake_msg = MagicMock(spec=Message)
+    fake_msg.answer_photo = AsyncMock()
+    fake_msg.answer = AsyncMock()
+    svc_spy = MagicMock(spec=WatchService)
+    svc_spy.fetch_avatar_bytes = AsyncMock()
+    await _answer_watch_card(fake_msg, cached_item, watch_service=svc_spy)
+    fake_msg.answer_photo.assert_awaited_once()
+    assert fake_msg.answer_photo.call_args.kwargs["photo"] == "cached_fid_123"
+    svc_spy.fetch_avatar_bytes.assert_not_awaited()
+
+    # 7. P0 RedisLock task-scoped token prevents stale task from deleting another task's lock
+    async def _task_a(ready: asyncio.Event, go_release: asyncio.Event) -> None:
+        assert await lock.acquire_lock("shared_k", ttl_seconds=10) is True
+        ready.set()
+        await go_release.wait()
+        await lock.release_lock("shared_k")
+
+    async def _task_b() -> bool:
+        return await lock.acquire_lock("shared_k", ttl_seconds=10)
+
+    ev_ready = asyncio.Event()
+    ev_release = asyncio.Event()
+    t_a = asyncio.create_task(_task_a(ev_ready, ev_release))
+    await ev_ready.wait()
+    await redis.delete("cont:lock:shared_k")  # simulate TTL expiration of task A's lock
+    assert await asyncio.create_task(_task_b()) is True
+    token_b = await redis.get("cont:lock:shared_k")
+    ev_release.set()
+    await t_a
+    assert await redis.get("cont:lock:shared_k") == token_b
+
+    # 8. P2 BulkCheckService.reserve_chat & ProxyPool.healthy_count
+    bulk_svc = BulkCheckService(checker=checker)
+    assert bulk_svc.reserve_chat(999) is True
+    assert bulk_svc.is_chat_busy(999) is True
+    assert bulk_svc.reserve_chat(999) is False
+    bulk_svc.release_chat(999)
+    assert bulk_svc.is_chat_busy(999) is False
+
+    pool = ProxyPool(["http://p1:8080", "http://p2:8080"])
+    assert pool.healthy_count() == 2
+    pool.report_failure("http://p1:8080")
+    assert pool.healthy_count() == 1
+    pool.report_failure("http://p2:8080")
+    assert pool.healthy_count() == 0
+    pool.report_success("http://p1:8080")
+    assert pool.healthy_count() == 1
 
     await redis.aclose()

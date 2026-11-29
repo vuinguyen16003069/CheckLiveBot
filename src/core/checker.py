@@ -63,6 +63,7 @@ class ProxyPool:
         self._cursor = 0
         self._cooldown_until: dict[str, float] = {}
         self._failures: dict[str, int] = {}
+        self._last_exhausted_log = 0.0
 
     def next_proxy(self) -> str | None:
         total = len(self._proxies)
@@ -88,7 +89,11 @@ class ProxyPool:
         failures = self._failures.get(proxy, 0) + 1
         self._failures[proxy] = failures
         cooldown = min(self._base_cooldown * 2 ** (failures - 1), self._max_cooldown)
-        self._cooldown_until[proxy] = time.monotonic() + cooldown
+        now = time.monotonic()
+        self._cooldown_until[proxy] = now + cooldown
+        if self.healthy_count() == 0 and now - self._last_exhausted_log >= 60.0:
+            self._last_exhausted_log = now
+            logger.warning("proxy_pool_exhausted total=%s", len(self._proxies))
 
     def report_success(self, proxy: str | None) -> None:
         if not proxy:
@@ -96,11 +101,14 @@ class ProxyPool:
         self._failures.pop(proxy, None)
         self._cooldown_until.pop(proxy, None)
 
-    def has_healthy_proxy(self) -> bool:
+    def healthy_count(self) -> int:
         if not self._proxies:
-            return False
+            return 0
         now = time.monotonic()
-        return any(self._cooldown_until.get(p, 0.0) <= now for p in self._proxies)
+        return sum(1 for p in self._proxies if self._cooldown_until.get(p, 0.0) <= now)
+
+    def has_healthy_proxy(self) -> bool:
+        return self.healthy_count() > 0
 
     def __len__(self) -> int:
         return len(self._proxies)

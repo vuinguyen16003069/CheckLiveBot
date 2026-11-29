@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import uuid
 from typing import Any
@@ -31,17 +32,22 @@ def create_redis_client(url: str) -> Redis:
         "health_check_interval": 30,
     }
     if normalized.lower().startswith("rediss://"):
-        kwargs["ssl_cert_reqs"] = None
+        kwargs["ssl_cert_reqs"] = "required"
     return Redis.from_url(normalized, **kwargs)
 
 
 class RedisLock:
-    """Lightweight token-safe Redis distributed lock."""
+    """Lightweight task-scoped, token-safe Redis distributed lock."""
 
     def __init__(self, redis: Redis, prefix: str = "checklivebot") -> None:
         self._redis = redis
         self._prefix = prefix
-        self._tokens: dict[str, str] = {}
+        self._tokens: dict[tuple[str, int], str] = {}
+
+    @staticmethod
+    def _slot(key: str) -> tuple[str, int]:
+        task = asyncio.current_task()
+        return (key, id(task) if task is not None else 0)
 
     async def acquire_lock(self, key: str, ttl_seconds: int) -> bool:
         token = uuid.uuid4().hex
@@ -52,12 +58,12 @@ class RedisLock:
             ex=ttl_seconds,
         )
         if acquired:
-            self._tokens[key] = token
+            self._tokens[self._slot(key)] = token
             return True
         return False
 
     async def release_lock(self, key: str) -> None:
-        token = self._tokens.pop(key, None)
+        token = self._tokens.pop(self._slot(key), None)
         if token is None:
             return
         full_key = f"{self._prefix}:lock:{key}"

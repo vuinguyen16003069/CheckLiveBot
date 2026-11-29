@@ -24,6 +24,7 @@ from src.modules.bulk.domain import extract_uid
 from src.modules.watch.domain import (
     WatchItem,
     WatchStatus,
+    format_die_notification,
     format_live_notification,
     format_watch_card,
     format_watch_list,
@@ -77,8 +78,20 @@ class TelegramWatchNotifier:
 
     async def notify_live(self, item: WatchItem) -> None:
         fetch_bytes = self._checker.fetch_avatar_bytes if self._checker is not None else None
-        photo = await _resolve_watch_photo(item, fetch_bytes)
-        text = format_live_notification(item)
+        photo: BufferedInputFile | str | None = await _resolve_watch_photo(item, fetch_bytes)
+        await self._send_notification(item, format_live_notification(item), photo=photo)
+
+    async def notify_die(self, item: WatchItem) -> None:
+        photo: BufferedInputFile | str | None = item.avatar_file_id or None
+        await self._send_notification(item, format_die_notification(item), photo=photo)
+
+    async def _send_notification(
+        self,
+        item: WatchItem,
+        text: str,
+        *,
+        photo: BufferedInputFile | str | None,
+    ) -> None:
         markup = build_watch_keyboard(item)
 
         async def _send() -> None:
@@ -204,7 +217,7 @@ def create_watch_router(watch_service: WatchService) -> Router:
             "• Dán 1 UID / link FB → Check ngay\n"
             "• Dán nhiều dòng UID hoặc gửi file <code>.txt</code> → Check hàng loạt (trả 1 file kết quả)\n\n"
             "<b>3. Lệnh nhanh</b>\n"
-            "• <code>/add UID | ghi chú | giá | FAQ</code>\n"
+            "• <code>/add UID | ghi chú | giá | FAQ</code> (tự theo dõi DIE ↔ LIVE đến khi Done)\n"
             "• <code>/check &lt;UID / link FB&gt;</code> | <code>/list</code> | <code>/stats</code>",
             reply_markup=build_reply_keyboard(),
         )
@@ -442,7 +455,7 @@ def create_watch_router(watch_service: WatchService) -> Router:
         chat_id = msg.chat.id
 
         try:
-            if action in ("edit", "delete", "delete_confirm", "cancel"):
+            if action in ("edit", "delete", "delete_confirm", "cancel", "done", "continue"):
                 target = await watch_service.get_watch(chat_id, watch_id)
                 if not await is_actor_authorized(
                     msg.bot, msg.chat, query.from_user.id, target.owner_user_id
@@ -508,12 +521,15 @@ def create_watch_router(watch_service: WatchService) -> Router:
                     await query.answer(toast)
                     return
             elif action in ("done", "cancel", "continue"):
-                status, toast = {
-                    "done": (WatchStatus.DONE, "✅ Đã đánh dấu Done kèo."),
-                    "cancel": (WatchStatus.CANCELLED, "❌ Đã hủy kèo."),
-                    "continue": (WatchStatus.DIE, "🔄 Đã tiếp tục theo dõi kèo."),
-                }[action]
-                item = await watch_service.mark_status(chat_id, watch_id, status)
+                if action == "continue":
+                    item = await watch_service.resume_watch(chat_id, watch_id)
+                    toast = "🔄 Đã tiếp tục theo dõi kèo."
+                else:
+                    status, toast = {
+                        "done": (WatchStatus.DONE, "✅ Đã đánh dấu Done kèo."),
+                        "cancel": (WatchStatus.CANCELLED, "❌ Đã hủy kèo."),
+                    }[action]
+                    item = await watch_service.mark_status(chat_id, watch_id, status)
                 text, markup = format_watch_card(item), build_watch_keyboard(item)
             else:
                 await query.answer("Hành động không hợp lệ.", show_alert=True)
@@ -693,6 +709,24 @@ async def _answer_watch_card(
     reply_markup: InlineKeyboardMarkup | None = None,
     watch_service: WatchService | None = None,
 ) -> None:
+    text = format_watch_card(item, title=title)
+    if item.avatar_file_id:
+        try:
+            await message.answer_photo(
+                photo=item.avatar_file_id,
+                caption=text,
+                reply_markup=reply_markup,
+                has_spoiler=item.is_hidden,
+            )
+            return
+        except TelegramBadRequest as exc:
+            logger.warning(
+                "watch_card_cached_photo_failed watch_id=%s uid=%s error=%s",
+                item.id,
+                item.uid,
+                exc,
+            )
+
     if item.status != WatchStatus.DIE:
         fetch_bytes = watch_service.fetch_avatar_bytes if watch_service is not None else None
         refresh_profile = watch_service.fetch_profile_info if watch_service is not None else None
@@ -724,8 +758,6 @@ async def _answer_watch_card(
                     item.uid,
                     exc,
                 )
-    else:
-        text = format_watch_card(item, title=title)
     await message.answer(text, reply_markup=reply_markup)
 
 

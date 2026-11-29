@@ -136,7 +136,17 @@ def build_single_check_markup(uid: str, outcome: CheckOutcome) -> InlineKeyboard
             callback_data=RecheckSingleCallback(uid=uid).pack(),
         )
     )
-    return InlineKeyboardMarkup(inline_keyboard=[row])
+    rows: list[list[InlineKeyboardButton]] = [row]
+    if outcome == CheckOutcome.LIVE:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="➕ Lên kèo UID này",
+                    callback_data=QuickWatchCallback(uid=uid).pack(),
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def create_bulk_router(bulk_service: BulkCheckService) -> Router:
@@ -248,33 +258,36 @@ def create_bulk_router(bulk_service: BulkCheckService) -> Router:
             await message.answer("❌ File quá lớn (tối đa 10 MB).")
             return
 
-        if bulk_service.is_chat_busy(message.chat.id):
+        if not bulk_service.reserve_chat(message.chat.id):
             await message.answer(
                 "⏳ Chat này đang có phiên kiểm tra hàng loạt đang chạy. "
                 "Vui lòng chờ hoàn tất hoặc bấm <b>🛑 Dừng check</b>."
             )
             return
-        if await state.get_state() is not None:
-            await state.clear()
-
-        buf = io.BytesIO()
-        await bot.download(document, destination=buf)
-        raw_bytes = buf.getvalue()
         try:
-            if len(raw_bytes) > 65536:
-                job_id, uids, _, truncated = await asyncio.to_thread(
-                    lambda: bulk_service.prepare_bulk_text(
+            if await state.get_state() is not None:
+                await state.clear()
+
+            buf = io.BytesIO()
+            await bot.download(document, destination=buf)
+            raw_bytes = buf.getvalue()
+            try:
+                if len(raw_bytes) > 65536:
+                    job_id, uids, _, truncated = await asyncio.to_thread(
+                        lambda: bulk_service.prepare_bulk_text(
+                            raw_bytes.decode("utf-8", errors="ignore")
+                        )
+                    )
+                else:
+                    job_id, uids, _, truncated = bulk_service.prepare_bulk_text(
                         raw_bytes.decode("utf-8", errors="ignore")
                     )
-                )
-            else:
-                job_id, uids, _, truncated = bulk_service.prepare_bulk_text(
-                    raw_bytes.decode("utf-8", errors="ignore")
-                )
-        except ValueError as exc:
-            await message.answer(f"❌ {exc}")
-            return
-        await _start_bulk_prepared(message, bulk_service, job_id, uids, truncated=truncated)
+            except ValueError as exc:
+                await message.answer(f"❌ {exc}")
+                return
+            await _start_bulk_prepared(message, bulk_service, job_id, uids, truncated=truncated)
+        finally:
+            bulk_service.release_chat(message.chat.id)
 
     @router.message(
         StateFilter(None, ListLookupStates.waiting_uid),

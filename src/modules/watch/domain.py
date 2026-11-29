@@ -32,7 +32,21 @@ class WatchItem(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     last_checked_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     live_detected_at: datetime | None = None
+    die_detected_at: datetime | None = None
     completed_at: datetime | None = None
+
+    @property
+    def is_active(self) -> bool:
+        return self.status in (WatchStatus.DIE, WatchStatus.LIVE)
+
+    @property
+    def last_transition_at(self) -> datetime | None:
+        if self.status == WatchStatus.LIVE:
+            return self.live_detected_at
+        if self.status == WatchStatus.DIE:
+            return self.die_detected_at
+        candidates = [dt for dt in (self.live_detected_at, self.die_detected_at) if dt is not None]
+        return max(candidates) if candidates else None
 
 
 class WatchStats(BaseModel):
@@ -125,11 +139,12 @@ def _spoiler(html_text: str, hidden: bool) -> str:
 
 def format_watch_card(item: WatchItem, title: str | None = None) -> str:
     if title is None:
-        header = (
-            f"🔔 🟢 <b>THÔNG BÁO TÀI KHOẢN ĐÃ LIVE!</b> <i>(#{item.id})</i>"
-            if item.status == WatchStatus.LIVE
-            else f"✅ <b>Chi tiết kèo theo dõi</b> <i>(#{item.id})</i>"
-        )
+        if item.status == WatchStatus.LIVE and item.live_detected_at is not None:
+            header = f"🔔 <b>THÔNG BÁO TÀI KHOẢN ĐÃ LIVE!</b> <i>(#{item.id})</i>"
+        elif item.status == WatchStatus.DIE and item.die_detected_at is not None:
+            header = f"🔔 <b>THÔNG BÁO TÀI KHOẢN ĐÃ DIE!</b> <i>(#{item.id})</i>"
+        else:
+            header = f"✅ <b>Chi tiết kèo theo dõi</b> <i>(#{item.id})</i>"
     else:
         header = f"<b>{html.escape(title)}</b> <i>(#{item.id})</i>"
 
@@ -142,9 +157,11 @@ def format_watch_card(item: WatchItem, title: str | None = None) -> str:
     price_val = _spoiler(html.escape(_format_price(item.price)), item.is_hidden)
 
     if item.status == WatchStatus.LIVE:
-        uid_line = f"✅ <b>UID</b> {uid_val} - <b>đã Sống lại</b>"
+        label = "đã Sống lại" if item.live_detected_at is not None else "LIVE"
+        uid_line = f"✅ <b>UID</b> {uid_val} - <b>{label}</b>"
     elif item.status == WatchStatus.DIE:
-        uid_line = f"❌ <b>UID</b> {uid_val} - <b>DIE</b>"
+        label = "đã DIE" if item.die_detected_at is not None else "DIE"
+        uid_line = f"❌ <b>UID</b> {uid_val} - <b>{label}</b>"
     elif item.status == WatchStatus.DONE:
         uid_line = f"✅ <b>UID</b> {uid_val} - <b>DONE</b>"
     else:
@@ -161,20 +178,13 @@ def format_watch_card(item: WatchItem, title: str | None = None) -> str:
     lines.append(f"💰 <b>Giá:</b> {price_val}")
 
     if item.faq:
-        faq_raw = (
-            f"{html.escape(item.faq)} → LIVE ✅"
-            if item.status == WatchStatus.LIVE
-            else html.escape(item.faq)
-        )
+        if item.status == WatchStatus.LIVE and item.live_detected_at is not None:
+            faq_raw = f"{html.escape(item.faq)} → LIVE ✅"
+        elif item.status == WatchStatus.DIE and item.die_detected_at is not None:
+            faq_raw = f"{html.escape(item.faq)} → DIE ❌"
+        else:
+            faq_raw = html.escape(item.faq)
         lines.append(f"⚠️ <b>FAQ:</b> {_spoiler(faq_raw, item.is_hidden)}")
-
-    progress_line = {
-        WatchStatus.DIE: "<b>Tiến trình:</b> Đang theo dõi chờ LIVE 🔴",
-        WatchStatus.LIVE: "<b>Tiến trình:</b> Đã LIVE lại 🟢",
-        WatchStatus.DONE: "<b>Tiến trình:</b> Đã Done kèo ✅",
-        WatchStatus.CANCELLED: "<b>Tiến trình:</b> Đã Hủy kèo ❌",
-    }[item.status]
-    lines.append(progress_line)
 
     aware_time = (
         item.created_at
@@ -184,15 +194,20 @@ def format_watch_card(item: WatchItem, title: str | None = None) -> str:
     vn_time = aware_time.astimezone(timezone(timedelta(hours=7))).strftime("%H:%M:%S %d/%m/%Y")
     lines.append(f"🕒 <b>Thời gian khởi tạo:</b> {_spoiler(vn_time, item.is_hidden)}")
 
-    if item.live_detected_at:
-        elapsed = format_duration(item.created_at, item.live_detected_at)
+    transition_at = item.last_transition_at
+    if transition_at is not None:
+        elapsed = format_duration(item.created_at, transition_at)
         lines.append(f"└ <b>Thời gian xử lý:</b> {_spoiler(elapsed, item.is_hidden)}")
 
     return "\n".join(lines)
 
 
 def format_live_notification(item: WatchItem) -> str:
-    return format_watch_card(item, title="🔔 🟢 THÔNG BÁO TÀI KHOẢN ĐÃ LIVE!")
+    return format_watch_card(item, title="🔔 THÔNG BÁO TÀI KHOẢN ĐÃ LIVE!")
+
+
+def format_die_notification(item: WatchItem) -> str:
+    return format_watch_card(item, title="🔔 THÔNG BÁO TÀI KHOẢN ĐÃ DIE!")
 
 
 def _format_list_note(note: str, max_len: int = 120) -> str:
