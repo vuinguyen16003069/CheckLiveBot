@@ -1101,3 +1101,155 @@ async def test_strict_checker_resolve_uid_streaming_errors_and_proxy_redaction()
     res = await checker.check("100099")
     assert res.outcome == CheckOutcome.ERROR
     assert res.detail == "unexpected parse bug"
+
+
+@pytest.mark.asyncio
+async def test_multi_platform_parsers_and_group_middleware() -> None:
+    from src.core.middleware import _is_group_bot_interaction  # type: ignore[reportPrivateUsage]
+    from src.core.ports import Platform
+    from src.core.redis import create_redis_client
+
+    # 1. Instagram HTML check: LIVE + profile_id + profile cache, DIE, login wall -> ERROR, 429 -> ERROR
+    ig_live_html = (
+        '<meta property="og:title" content="Vui Nguyễn Quang (@vuinguyen16003069) • Instagram photos and videos">'
+        '<meta property="og:image" content="https://scontent.cdninstagram.com/avatar.jpg">'
+        '<script>{"profile_id":"55481814376"}</script>'
+    )
+
+    class _IGResp:
+        def __init__(self, status_code: int, text: str = "", url: str = "") -> None:
+            self.status_code = status_code
+            self.text = text
+            self.url = url
+
+    ig_sess = _FakeSession(
+        [
+            _IGResp(200, ig_live_html, "https://www.instagram.com/vuinguyen16003069/"),
+            _IGResp(200, "<title>Instagram</title>", "https://www.instagram.com/ghost_user/"),
+            _IGResp(200, "<title>Login</title>", "https://www.instagram.com/accounts/login/"),
+            _IGResp(429, "", "https://www.instagram.com/u/"),
+        ]
+    )
+    ig_checker = CurlCffiFacebookChecker(session=ig_sess, cache_ttl_seconds=0.0)  # type: ignore[arg-type]
+    ig_live = await ig_checker.check("vuinguyen16003069", platform=Platform.INSTAGRAM)
+    assert (ig_live.outcome, ig_live.detail, ig_live.platform_uid) == (
+        CheckOutcome.LIVE,
+        None,
+        "55481814376",
+    )
+    assert await ig_checker.fetch_profile_info(
+        "vuinguyen16003069", platform=Platform.INSTAGRAM
+    ) == (
+        "Vui Nguyễn Quang",
+        "https://scontent.cdninstagram.com/avatar.jpg",
+    )
+    assert (
+        await ig_checker.check("ghost_user", platform=Platform.INSTAGRAM)
+    ).outcome == CheckOutcome.DIE
+    assert (
+        await ig_checker.check("vuinguyen16003069", platform=Platform.INSTAGRAM)
+    ).outcome == CheckOutcome.ERROR
+    assert (await ig_checker.check("u", platform=Platform.INSTAGRAM)).outcome == CheckOutcome.ERROR
+    await ig_checker.close()
+
+    # 2. TikTok /share/user/{uid} redirect path (48 B) & WhatsApp-UA HTML path (~6 KB)
+    tt_live_html = (
+        '<meta property="og:title" content="kẻ đánh cắp kí ức on TikTok">'
+        '<meta property="og:image" content="https://p16-sign.tiktokcdn.com/avt.jpg">'
+        '<meta property="al:android:url" content="snssdk1180://user/profile/7046049655025468417?refer=fb">'
+    )
+    tt_die_html = '<meta property="og:title" content="Visit TikTok to discover profiles!">'
+
+    class _TTResp:
+        def __init__(self, status_code: int, text: str = "", location: str = "") -> None:
+            self.status_code = status_code
+            self.text = text
+            self.headers = {"location": location} if location else {}
+
+    tt_sess = _FakeSession(
+        [
+            _TTResp(301, location="https://www.tiktok.com/@kadusa38"),
+            _TTResp(301, location="https://www.tiktok.com/404?fromUrl=x"),
+            _TTResp(429),
+            _TTResp(200, text=tt_live_html),
+            _TTResp(200, text=tt_die_html),
+            _TTResp(200, text="<html></html>"),
+        ]
+    )
+    tt_checker = CurlCffiFacebookChecker(session=tt_sess, cache_ttl_seconds=0.0)  # type: ignore[arg-type]
+    r_uid_live = await tt_checker.check("7046049655025468417", platform=Platform.TIKTOK)
+    assert (r_uid_live.outcome, r_uid_live.detail, r_uid_live.username) == (
+        CheckOutcome.LIVE,
+        None,
+        "kadusa38",
+    )
+    assert (await tt_checker.check("111", platform=Platform.TIKTOK)).outcome == CheckOutcome.DIE
+    assert (await tt_checker.check("222", platform=Platform.TIKTOK)).outcome == CheckOutcome.ERROR
+
+    r_user_live = await tt_checker.check("kadusa38", platform=Platform.TIKTOK)
+    assert (r_user_live.outcome, r_user_live.detail, r_user_live.platform_uid) == (
+        CheckOutcome.LIVE,
+        None,
+        "7046049655025468417",
+    )
+    assert await tt_checker.fetch_profile_info("kadusa38", platform=Platform.TIKTOK) == (
+        "kẻ đánh cắp kí ức",
+        "https://p16-sign.tiktokcdn.com/avt.jpg",
+    )
+    assert (await tt_checker.check("ghost", platform=Platform.TIKTOK)).outcome == CheckOutcome.DIE
+    assert (
+        await tt_checker.check("ghost2", platform=Platform.TIKTOK)
+    ).outcome == CheckOutcome.ERROR
+    await tt_checker.close()
+
+    # 4. Group middleware recognizes IG & TikTok links and prefixes
+    for sample in (
+        "https://www.instagram.com/vuinguyen16003069/",
+        "https://www.tiktok.com/@kadusa38",
+        "ig:vuinguyen16003069",
+        "tt:7046049655025468417",
+    ):
+        msg = MagicMock()
+        msg.chat.type = "supergroup"
+        msg.document = None
+        msg.reply_to_message = None
+        msg.text = sample
+        assert _is_group_bot_interaction(msg) is True
+
+    # 5. Redis TLS verification defaults to required for rediss://
+    client_default = create_redis_client("rediss://user:pass@host:6379/0")
+    assert client_default.connection_pool.connection_kwargs.get("ssl_cert_reqs") == "required"
+    client_noverify = create_redis_client("rediss://user:pass@host:6379/0", ssl_verify=False)
+    assert client_noverify.connection_pool.connection_kwargs.get("ssl_cert_reqs") is None
+
+
+@pytest.mark.asyncio
+async def test_redis_lock_task_scoped_token_prevents_cross_task_release() -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    lock = RedisLock(redis, prefix="locktest")
+
+    async def task_a(ready: asyncio.Event, proceed: asyncio.Event) -> None:
+        assert await lock.acquire_lock("k1", ttl_seconds=10) is True
+        ready.set()
+        await proceed.wait()
+        # Even after Task B replaced the key, Task A's release must NOT delete Task B's lock
+        await lock.release_lock("k1")
+
+    ready = asyncio.Event()
+    proceed = asyncio.Event()
+    ta = asyncio.create_task(task_a(ready, proceed))
+    await ready.wait()
+
+    # Simulate TTL expiry and Task B acquiring the same key
+    await redis.delete("locktest:lock:k1")
+    assert await lock.acquire_lock("k1", ttl_seconds=10) is True
+    token_b = await redis.get("locktest:lock:k1")
+    assert token_b is not None
+
+    proceed.set()
+    await ta
+    # Task B's lock must still be intact
+    assert await redis.get("locktest:lock:k1") == token_b
+    await lock.release_lock("k1")
+    assert await redis.get("locktest:lock:k1") is None
+    await redis.aclose()

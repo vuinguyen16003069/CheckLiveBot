@@ -6,7 +6,9 @@ from collections.abc import Sequence
 
 from pydantic import BaseModel
 
-from src.core.ports import CheckOutcome
+from src.core.ports import CheckOutcome, Platform, canonical_target_key, platform_label
+
+# --- [Models & Constants] ---
 
 
 class BulkSummary(BaseModel):
@@ -23,6 +25,7 @@ _FB_URL_RE = re.compile(
     r"^(?:https?://)?(?:(?:www|m|mbasic|web)\.)?(?:facebook|fb)\.com/([^\s?#]+)",
     re.IGNORECASE,
 )
+
 _FB_NON_PROFILE_SEGMENTS = frozenset(
     {
         "login",
@@ -46,6 +49,7 @@ _FB_NON_PROFILE_SEGMENTS = frozenset(
         "search",
     }
 )
+
 _UID_PATTERNS = (
     re.compile(r"(?:profile\.php\?[^#\s]*\bid=)([1-9]\d{0,19})", re.IGNORECASE),
     re.compile(
@@ -57,7 +61,29 @@ _UID_PATTERNS = (
         re.IGNORECASE,
     ),
 )
+
 _UID_TOKEN_RE = re.compile(r"\b([1-9]\d{4,19})\b")
+
+_IG_RESERVED = {
+    "p",
+    "reel",
+    "reels",
+    "stories",
+    "explore",
+    "accounts",
+    "direct",
+    "about",
+    "legal",
+    "developer",
+    "developers",
+    "tv",
+    "api",
+    "web",
+    "static",
+    "ad_tools",
+}
+
+# --- [Hàm tiện ích] ---
 
 
 def extract_fb_url(raw: str) -> str | None:
@@ -86,32 +112,85 @@ def extract_uid(raw: str) -> str | None:
     return None
 
 
-def extract_uids_from_text(text: str, max_uids: int = 50000) -> tuple[list[str], int, int]:
-    """Extract deduplicated UIDs preserving order. Returns (uids, skipped, truncated_lines)."""
+def extract_target(raw: str) -> tuple[Platform, str] | None:
+    """Detect FB UID/URL, IG URL/`ig:<user>`, or TikTok URL/`tt:<user|uid>`."""
+    text = raw.strip()
+    if not text:
+        return None
+
+    if match := re.match(r"^ig:@?([A-Za-z0-9._]{1,30})$", text, re.IGNORECASE):
+        user = match.group(1).lower()
+        if user.isdigit() or user in _IG_RESERVED:
+            return None
+        return Platform.INSTAGRAM, user
+    if match := re.match(r"^tt:@?([A-Za-z0-9._]{2,24}|[1-9]\d{4,19})$", text, re.IGNORECASE):
+        ident = match.group(1)
+        return Platform.TIKTOK, ident if ident.isdigit() else ident.lower()
+
+    if match := re.match(
+        r"^(?:https?://)?(?:www\.|m\.)?instagram\.com/([A-Za-z0-9._]{1,30})(?:[/?#].*)?$",
+        text,
+        re.IGNORECASE,
+    ):
+        user = match.group(1).lower()
+        if user in _IG_RESERVED:
+            return None
+        return Platform.INSTAGRAM, user
+
+    if match := re.match(
+        r"^(?:https?://)?(?:www\.|m\.)?tiktok\.com/@([A-Za-z0-9._]{2,24})(?:[/?#].*)?$",
+        text,
+        re.IGNORECASE,
+    ):
+        return Platform.TIKTOK, match.group(1).lower()
+    if match := re.match(
+        r"^(?:https?://)?(?:www\.|m\.)?tiktok\.com/share/user/([1-9]\d{4,19})(?:[/?#].*)?$",
+        text,
+        re.IGNORECASE,
+    ):
+        return Platform.TIKTOK, match.group(1)
+
+    uid = extract_uid(text)
+    if uid:
+        return Platform.FACEBOOK, uid
+    return None
+
+
+def extract_targets_from_text(
+    text: str, max_uids: int = 50000
+) -> tuple[list[tuple[Platform, str]], int, int]:
+    """Extract deduplicated (platform, identifier) pairs preserving order."""
     seen: set[str] = set()
-    uids: list[str] = []
+    targets: list[tuple[Platform, str]] = []
     skipped = 0
     truncated = 0
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
-        if len(uids) >= max_uids:
+        if len(targets) >= max_uids:
             truncated += 1
             continue
-        uid = extract_uid(stripped)
-        if uid is None:
+        target = extract_target(stripped)
+        if target is None:
             token_match = _UID_TOKEN_RE.search(stripped)
-            uid = token_match.group(1) if token_match else None
-        if uid is None:
+            target = (Platform.FACEBOOK, token_match.group(1)) if token_match else None
+        if target is None:
             skipped += 1
             continue
-        if uid in seen:
+        key = canonical_target_key(*target)
+        if key in seen:
             skipped += 1
             continue
-        seen.add(uid)
-        uids.append(uid)
-    return uids, skipped, truncated
+        seen.add(key)
+        targets.append(target)
+    return targets, skipped, truncated
+
+
+def extract_uids_from_text(text: str, max_uids: int = 50000) -> tuple[list[str], int, int]:
+    """Extract deduplicated canonical target keys preserving order."""
+    targets, skipped, truncated = extract_targets_from_text(text, max_uids=max_uids)
+    return [canonical_target_key(p, ident) for p, ident in targets], skipped, truncated
 
 
 def render_progress_bar(done: int, total: int, width: int = 12) -> str:
@@ -121,6 +200,9 @@ def render_progress_bar(done: int, total: int, width: int = 12) -> str:
     filled = round(ratio * width)
     percent = int(ratio * 100)
     return f"[{'█' * filled}{'░' * (width - filled)}] {percent}%"
+
+
+# --- [Hàm chính] ---
 
 
 def format_bulk_progress(
@@ -170,23 +252,42 @@ def format_single_check(
     outcome: CheckOutcome,
     *,
     fb_name: str | None = None,
+    platform: Platform = Platform.FACEBOOK,
+    username: str = "",
+    platform_uid: str = "",
 ) -> str:
+    label = platform_label(platform)
+    tag = "" if platform == Platform.FACEBOOK else f"[{platform.value}] "
     uid_html = f"<code>{html.escape(uid)}</code>"
-    if outcome == CheckOutcome.LIVE:
-        status_line = f"✅ <b>UID</b> {uid_html} - <b>LIVE</b>"
-        name_display = html.escape(fb_name) if fb_name else "Không công khai"
-        return (
-            f"🔎 <b>Kiểm tra nhanh UID</b>\n\n{status_line}\n👤 <b>Tên Facebook:</b> {name_display}"
+    id_line = uid_html
+    if platform == Platform.INSTAGRAM:
+        handle = f"@{html.escape((username or uid).lstrip('@'))}"
+        id_line = (
+            f"{handle} · UID <code>{html.escape(platform_uid)}</code>" if platform_uid else handle
         )
+    elif platform == Platform.TIKTOK:
+        if username and platform_uid:
+            id_line = f"@{html.escape(username.lstrip('@'))} · UID <code>{html.escape(platform_uid)}</code>"
+        elif username:
+            id_line = f"@{html.escape(username.lstrip('@'))}"
+        else:
+            id_line = f"UID {uid_html}"
+    else:
+        id_line = f"UID {uid_html}"
+
+    if outcome == CheckOutcome.LIVE:
+        status_line = f"✅ <b>{tag}{id_line}</b> - <b>LIVE</b>"
+        name_display = html.escape(fb_name) if fb_name else "Không công khai"
+        return f"🔎 <b>Kiểm tra nhanh {label}</b>\n\n{status_line}\n👤 <b>Tên {label}:</b> {name_display}"
     if outcome == CheckOutcome.DIE:
         return (
-            f"🔎 <b>Kiểm tra nhanh UID</b>\n\n"
-            f"❌ <b>UID</b> {uid_html} - <b>DIE</b>\n"
-            f"👤 <b>Tên Facebook:</b> UID DIE"
+            f"🔎 <b>Kiểm tra nhanh {label}</b>\n\n"
+            f"❌ <b>{tag}{id_line}</b> - <b>DIE</b>\n"
+            f"👤 <b>Tên {label}:</b> UID DIE"
         )
     return (
-        f"🔎 <b>Kiểm tra nhanh UID</b>\n\n"
-        f"⚠️ <b>UID</b> {uid_html} - <b>LỖI MẠNG / KHÔNG XÁC ĐỊNH</b>"
+        f"🔎 <b>Kiểm tra nhanh {label}</b>\n\n"
+        f"⚠️ <b>{tag}{id_line}</b> - <b>LỖI MẠNG / KHÔNG XÁC ĐỊNH</b>"
     )
 
 

@@ -8,7 +8,7 @@ import pytest
 from aiogram import Bot
 from aiogram.types import Message
 
-from src.core.ports import CheckOutcome, UidCheckResult
+from src.core.ports import CheckOutcome, Platform, UidCheckResult
 from src.modules.bulk.domain import (
     BulkSummary,
     build_combined_result_file,
@@ -41,7 +41,7 @@ class _StubChecker:
         self._fail_uid = fail_uid
         self.called: list[str] = []
 
-    async def check(self, uid: str) -> UidCheckResult:
+    async def check(self, uid: str, *, platform: Platform = Platform.FACEBOOK) -> UidCheckResult:
         if self._delay > 0:
             await asyncio.sleep(self._delay)
         if self._fail_uid == uid:
@@ -49,10 +49,14 @@ class _StubChecker:
         self.called.append(uid)
         return UidCheckResult(uid=uid, outcome=self._outcomes.get(uid, CheckOutcome.DIE))
 
-    async def verify_live(self, uid: str) -> UidCheckResult:
+    async def verify_live(
+        self, uid: str, *, platform: Platform = Platform.FACEBOOK
+    ) -> UidCheckResult:
         return await self.check(uid)
 
-    async def fetch_profile_info(self, uid: str) -> tuple[str | None, str | None]:
+    async def fetch_profile_info(
+        self, uid: str, *, platform: Platform = Platform.FACEBOOK
+    ) -> tuple[str | None, str | None]:
         return (
             ("Vui Nguyễn", "https://scontent.xx.fbcdn.net/avatar.jpg")
             if self._outcomes.get(uid) == CheckOutcome.LIVE
@@ -332,7 +336,9 @@ async def test_check_single_uid_profile_fetches_on_live_and_cancels_on_die() -> 
     cancelled_uids: list[str] = []
 
     class _SlowProfileChecker(_StubChecker):
-        async def fetch_profile_info(self, uid: str) -> tuple[str | None, str | None]:
+        async def fetch_profile_info(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> tuple[str | None, str | None]:
             if self._outcomes.get(uid) == CheckOutcome.LIVE:
                 return "Mark Zuckerberg", "https://scontent.xx.fbcdn.net/zuck.jpg"
             try:
@@ -551,7 +557,9 @@ async def test_bulk_edge_cases_cancel_all_errors_small_txt_and_smart_text() -> N
     cancelled_uids: list[str] = []
 
     class _BoomChecker(_StubChecker):
-        async def fetch_profile_info(self, uid: str) -> tuple[str | None, str | None]:
+        async def fetch_profile_info(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> tuple[str | None, str | None]:
             try:
                 await asyncio.sleep(5.0)
             except asyncio.CancelledError:
@@ -730,14 +738,20 @@ async def test_bulk_hardening_busy_guard_truncation_and_group_auth() -> None:
     gate = asyncio.Event()
 
     class _SlowChecker:
-        async def check(self, uid: str) -> UidCheckResult:
+        async def check(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
             await gate.wait()
             return UidCheckResult(uid=uid, outcome=CheckOutcome.LIVE)
 
-        async def verify_live(self, uid: str) -> UidCheckResult:
+        async def verify_live(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
             return UidCheckResult(uid=uid, outcome=CheckOutcome.LIVE)
 
-        async def fetch_profile_info(self, uid: str) -> tuple[str | None, str | None]:
+        async def fetch_profile_info(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> tuple[str | None, str | None]:
             return None, None
 
         async def fetch_avatar_bytes(self, url: str) -> bytes | None:
@@ -836,7 +850,9 @@ async def test_strict_bulk_worker_crash_isolation_cancellation_and_adversarial_p
     sibling_cancelled = asyncio.Event()
 
     class _CrashingChecker:
-        async def check(self, uid: str) -> UidCheckResult:
+        async def check(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
             if uid == "10001":
                 await asyncio.sleep(0.01)
                 raise RuntimeError("fatal worker crash")
@@ -847,10 +863,14 @@ async def test_strict_bulk_worker_crash_isolation_cancellation_and_adversarial_p
                 raise
             return UidCheckResult(uid=uid, outcome=CheckOutcome.LIVE)
 
-        async def verify_live(self, uid: str) -> UidCheckResult:
+        async def verify_live(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
             return UidCheckResult(uid=uid, outcome=CheckOutcome.LIVE)
 
-        async def fetch_profile_info(self, uid: str) -> tuple[str | None, str | None]:
+        async def fetch_profile_info(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> tuple[str | None, str | None]:
             return None, None
 
         async def fetch_avatar_bytes(self, url: str) -> bytes | None:
@@ -881,3 +901,68 @@ async def test_strict_bulk_worker_crash_isolation_cancellation_and_adversarial_p
     assert svc.is_chat_busy(900) is False
     assert any(job_id in msg and "gặp sự cố" in msg for msg in notifier.progress_updates)
     await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_multi_platform_extract_target_and_mixed_bulk() -> None:
+    from src.modules.bulk.domain import extract_target, extract_targets_from_text
+
+    assert extract_target("100045216769361") == (Platform.FACEBOOK, "100045216769361")
+    assert extract_target("https://www.instagram.com/vuinguyen16003069/") == (
+        Platform.INSTAGRAM,
+        "vuinguyen16003069",
+    )
+    assert extract_target("ig:VuiNguyen16003069") == (Platform.INSTAGRAM, "vuinguyen16003069")
+    assert extract_target("ig:55481814376") is None  # IG numeric UID only is explicitly rejected
+    assert extract_target("https://www.tiktok.com/@kadusa38") == (Platform.TIKTOK, "kadusa38")
+    assert extract_target("https://www.tiktok.com/share/user/7046049655025468417") == (
+        Platform.TIKTOK,
+        "7046049655025468417",
+    )
+    assert extract_target("tt:7046049655025468417") == (Platform.TIKTOK, "7046049655025468417")
+
+    mixed_text = (
+        "10001\n"
+        "https://www.instagram.com/vuinguyen16003069/\n"
+        "ig:vuinguyen16003069\n"  # duplicate IG
+        "https://www.tiktok.com/@kadusa38\n"
+        "tt:7046049655025468417\n"
+    )
+    targets, skipped, truncated = extract_targets_from_text(mixed_text)
+    assert targets == [
+        (Platform.FACEBOOK, "10001"),
+        (Platform.INSTAGRAM, "vuinguyen16003069"),
+        (Platform.TIKTOK, "kadusa38"),
+        (Platform.TIKTOK, "7046049655025468417"),
+    ]
+    assert (skipped, truncated) == (1, 0)
+
+    # Mixed bulk execution routes each item with its detected platform
+    seen_calls: list[tuple[Platform, str]] = []
+
+    class _MultiChecker(_StubChecker):
+        async def check(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
+            seen_calls.append((platform, uid))
+            return UidCheckResult(
+                uid=uid,
+                outcome=CheckOutcome.LIVE if platform != Platform.INSTAGRAM else CheckOutcome.DIE,
+            )
+
+    svc = BulkCheckService(checker=_MultiChecker({}), concurrency=4, progress_interval_seconds=0.5)
+    notifier = _StubBulkNotifier()
+    job_id, total, _ = svc.start_bulk_text(
+        chat_id=900, text=mixed_text, status_message_id=1, notifier=notifier
+    )
+    assert job_id
+    assert total == 4
+    await asyncio.wait_for(notifier.done.wait(), timeout=5.0)
+    assert set(seen_calls) == {
+        (Platform.FACEBOOK, "10001"),
+        (Platform.INSTAGRAM, "vuinguyen16003069"),
+        (Platform.TIKTOK, "kadusa38"),
+        (Platform.TIKTOK, "7046049655025468417"),
+    }
+    assert set(notifier.results[0][0]) == {"10001", "tt:kadusa38", "tt:7046049655025468417"}
+    assert notifier.results[0][1] == ["ig:vuinguyen16003069"]

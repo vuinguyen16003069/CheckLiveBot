@@ -9,7 +9,7 @@ import fakeredis.aioredis
 import pytest
 from aiogram.types import Message
 
-from src.core.ports import CheckOutcome, UidCheckResult
+from src.core.ports import CheckOutcome, Platform, UidCheckResult
 from src.core.redis import RedisLock
 from src.modules.watch.domain import (
     WatchItem,
@@ -54,11 +54,13 @@ class _StubChecker:
         self.verify_mapping = verify_mapping or {}
         self.check_calls: list[str] = []
 
-    async def check(self, uid: str) -> UidCheckResult:
+    async def check(self, uid: str, *, platform: Platform = Platform.FACEBOOK) -> UidCheckResult:
         self.check_calls.append(uid)
         return UidCheckResult(uid=uid, outcome=self.mapping.get(uid, CheckOutcome.DIE))
 
-    async def verify_live(self, uid: str) -> UidCheckResult:
+    async def verify_live(
+        self, uid: str, *, platform: Platform = Platform.FACEBOOK
+    ) -> UidCheckResult:
         if uid in self.verify_mapping:
             outcome, name = self.verify_mapping[uid]
             return UidCheckResult(uid=uid, outcome=outcome, detail=name)
@@ -68,7 +70,9 @@ class _StubChecker:
             detail="Trang Linh",
         )
 
-    async def fetch_profile_info(self, uid: str) -> tuple[str | None, str | None]:
+    async def fetch_profile_info(
+        self, uid: str, *, platform: Platform = Platform.FACEBOOK
+    ) -> tuple[str | None, str | None]:
         if self.mapping.get(uid) == CheckOutcome.LIVE:
             return "Trang Linh", "https://scontent.xx.fbcdn.net/avatar.jpg"
         return None, None
@@ -989,12 +993,16 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
     cancelled_uids: list[str] = []
 
     class _FailingChecker(_StubChecker):
-        async def check(self, uid: str) -> UidCheckResult:
+        async def check(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
             if uid == "100077":
                 raise RuntimeError("graph boom")
             return await super().check(uid)
 
-        async def fetch_profile_info(self, uid: str) -> tuple[str | None, str | None]:
+        async def fetch_profile_info(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> tuple[str | None, str | None]:
             if uid == "100077":
                 try:
                     await asyncio.sleep(5.0)
@@ -1177,13 +1185,19 @@ async def test_watch_hardening_scan_race_all_ttl_length_caps_and_group_auth() ->
 
     # 3. scan_once() skips deleted/cancelled watches instead of resurrecting them
     class _RaceChecker:
-        async def check(self, uid: str) -> UidCheckResult:
+        async def check(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
             return UidCheckResult(uid=uid, outcome=CheckOutcome.LIVE)
 
-        async def verify_live(self, uid: str) -> UidCheckResult:
+        async def verify_live(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
             return UidCheckResult(uid=uid, outcome=CheckOutcome.LIVE)
 
-        async def fetch_profile_info(self, uid: str) -> tuple[str | None, str | None]:
+        async def fetch_profile_info(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> tuple[str | None, str | None]:
             # Simulate user deleting the watch while HTTP check is in-flight
             await repo.delete(race_item)
             return "Race User", None
@@ -1308,7 +1322,9 @@ async def test_strict_watch_concurrency_ttl_validation_url_add_and_wizard_caps()
     assert repo.ttl_policy == policy
 
     class _SlowCheckStub(_StubChecker):
-        async def check(self, uid: str) -> UidCheckResult:
+        async def check(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
             await asyncio.sleep(0.03)
             return await super().check(uid)
 
@@ -1568,5 +1584,120 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     assert r3.outcome == CheckOutcome.LIVE
     assert session.get.await_count == 2  # verify_live always hits network
     await cached_checker.close()
+
+    await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_multi_platform_watch_ig_and_tiktok_uid_and_rename() -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    repo = RedisWatchRepository(redis, prefix="mpwatch")
+    lock = RedisLock(redis, prefix="mpwatch")
+
+    class _MultiWatchChecker:
+        def __init__(self) -> None:
+            self.outcomes: dict[tuple[Platform, str], UidCheckResult] = {
+                (Platform.INSTAGRAM, "vuinguyen16003069"): UidCheckResult(
+                    uid="vuinguyen16003069",
+                    outcome=CheckOutcome.LIVE,
+                    username="vuinguyen16003069",
+                    platform_uid="55481814376",
+                ),
+                (Platform.TIKTOK, "kadusa38"): UidCheckResult(
+                    uid="kadusa38",
+                    outcome=CheckOutcome.LIVE,
+                    username="kadusa38",
+                    platform_uid="7046049655025468417",
+                ),
+                (Platform.TIKTOK, "7046049655025468417"): UidCheckResult(
+                    uid="7046049655025468417",
+                    outcome=CheckOutcome.LIVE,
+                    username="kadusa38",
+                    platform_uid="7046049655025468417",
+                ),
+            }
+
+        async def check(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
+            return self.outcomes.get(
+                (platform, uid), UidCheckResult(uid=uid, outcome=CheckOutcome.DIE)
+            )
+
+        async def verify_live(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> UidCheckResult:
+            return await self.check(uid, platform=platform)
+
+        async def fetch_profile_info(
+            self, uid: str, *, platform: Platform = Platform.FACEBOOK
+        ) -> tuple[str | None, str | None]:
+            if platform == Platform.INSTAGRAM:
+                return "Vui Nguyễn Quang", "https://scontent.cdninstagram.com/a.jpg"
+            if platform == Platform.TIKTOK:
+                return "kẻ đánh cắp kí ức", "https://p16-sign.tiktokcdn.com/b.jpg"
+            return None, None
+
+        async def fetch_avatar_bytes(self, url: str) -> bytes | None:
+            return b"\xff\xd8\xff" if url else None
+
+        async def resolve_uid_from_url(self, url: str) -> str | None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    checker = _MultiWatchChecker()
+    svc = WatchService(repo=repo, checker=checker, lock=lock)
+
+    # 1. Add IG by link -> stores username + extracted profile_id
+    ig_item = await svc.add_watch(
+        10, 1, "https://www.instagram.com/vuinguyen16003069/ | Kèo IG | 50k | 282"
+    )
+    assert ig_item.platform == Platform.INSTAGRAM
+    assert ig_item.uid == "vuinguyen16003069"
+    assert ig_item.platform_uid == "55481814376"
+    assert ig_item.fb_name == "Vui Nguyễn Quang"
+    ig_card = format_watch_card(ig_item)
+    assert "[IG]" in ig_card
+    assert "55481814376" in ig_card
+    assert "Tên Instagram:" in ig_card
+
+    # 2. Add TikTok by @username -> auto-promotes uid to permanent numeric TikTok UID!
+    tt_item = await svc.add_watch(10, 1, "https://www.tiktok.com/@kadusa38 | Kèo TT | 100k")
+    assert tt_item.platform == Platform.TIKTOK
+    assert tt_item.uid == "7046049655025468417"
+    assert tt_item.username == "kadusa38"
+    assert tt_item.platform_uid == "7046049655025468417"
+    tt_card = format_watch_card(tt_item)
+    assert "[TT]" in tt_card
+    assert "7046049655025468417" in tt_card
+    assert "Tên TikTok:" in tt_card
+
+    # 3. Continuous scan: IG flips LIVE -> DIE, TikTok flips LIVE -> DIE then back LIVE with a NEW @username!
+    notifier = _StubNotifier()
+    scanner = WatcherScanService(repo=repo, checker=checker, lock=lock, notifier=notifier)
+    checker.outcomes[(Platform.INSTAGRAM, "vuinguyen16003069")] = UidCheckResult(
+        uid="vuinguyen16003069", outcome=CheckOutcome.DIE
+    )
+    checker.outcomes[(Platform.TIKTOK, "7046049655025468417")] = UidCheckResult(
+        uid="7046049655025468417", outcome=CheckOutcome.DIE, platform_uid="7046049655025468417"
+    )
+    assert await scanner.scan_once() == 2
+    assert len(notifier.notified_die) == 2
+
+    # Release locks to simulate next cycle after cooldown; TikTok comes back LIVE with renamed handle
+    await lock.release_lock(f"notify:{tt_item.id}")
+    await redis.delete(f"mpwatch:lock:notify:{tt_item.id}")
+    checker.outcomes[(Platform.TIKTOK, "7046049655025468417")] = UidCheckResult(
+        uid="7046049655025468417",
+        outcome=CheckOutcome.LIVE,
+        username="kadusa_renamed",
+        platform_uid="7046049655025468417",
+    )
+    assert await scanner.scan_once() == 1
+    refreshed_tt = await svc.get_watch(10, tt_item.id)
+    assert refreshed_tt.status == WatchStatus.LIVE
+    assert refreshed_tt.username == "kadusa_renamed"
 
     await redis.aclose()

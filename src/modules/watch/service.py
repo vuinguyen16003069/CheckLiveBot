@@ -10,8 +10,14 @@ from typing import Protocol, cast
 
 from redis.asyncio import Redis
 
-from src.core.ports import CheckOutcome, FacebookCheckerPort, LockPort
-from src.modules.bulk.domain import extract_fb_url, extract_uid
+from src.core.ports import (
+    CheckOutcome,
+    FacebookCheckerPort,
+    LockPort,
+    Platform,
+    canonical_target_key,
+)
+from src.modules.bulk.domain import extract_fb_url, extract_target
 from src.modules.watch.domain import (
     WatchItem,
     WatchStats,
@@ -21,6 +27,8 @@ from src.modules.watch.domain import (
 )
 
 logger = logging.getLogger(__name__)
+
+# --- [Hàm tiện ích] ---
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -119,6 +127,9 @@ class WatchNotifierPort(Protocol):
     async def notify_die(self, item: WatchItem) -> None: ...
 
 
+# --- [Hàm chính] ---
+
+
 class RedisWatchRepository:
     def __init__(
         self,
@@ -147,6 +158,9 @@ class RedisWatchRepository:
         price: str,
         faq: str,
         status: WatchStatus,
+        platform: Platform = Platform.FACEBOOK,
+        username: str = "",
+        platform_uid: str = "",
         fb_name: str = "",
         avatar_url: str = "",
     ) -> WatchItem:
@@ -158,6 +172,9 @@ class RedisWatchRepository:
             chat_id=chat_id,
             owner_user_id=owner_user_id,
             uid=uid,
+            platform=platform,
+            username=username,
+            platform_uid=platform_uid,
             fb_name=fb_name,
             avatar_url=avatar_url,
             note=note,
@@ -186,7 +203,7 @@ class RedisWatchRepository:
             pipe.expire(chat_key, container_ttl)
             pipe.zadd(status_key, {str(watch_id): status_score})
             pipe.expire(status_key, item_ttl)
-            pipe.hset(uid_key, uid, str(watch_id))
+            pipe.hset(uid_key, item.canonical_key, str(watch_id))
             pipe.expire(uid_key, container_ttl)
             if status in (WatchStatus.DIE, WatchStatus.LIVE):
                 pipe.sadd(active_key, str(watch_id))
@@ -194,14 +211,21 @@ class RedisWatchRepository:
             await pipe.execute()
         return item
 
-    async def find_by_uid(self, chat_id: int, uid: str) -> WatchItem | None:
-        raw_id = cast(str | None, await self._redis.hget(self._k(f"chat_uid:{chat_id}"), uid))
+    async def find_by_uid(
+        self,
+        chat_id: int,
+        uid: str,
+        *,
+        platform: Platform = Platform.FACEBOOK,
+    ) -> WatchItem | None:
+        key = canonical_target_key(platform, uid)
+        raw_id = cast(str | None, await self._redis.hget(self._k(f"chat_uid:{chat_id}"), key))
         if not raw_id:
             return None
         item = await self.get(int(raw_id))
-        if item is not None and item.chat_id == chat_id and item.uid == uid:
+        if item is not None and item.chat_id == chat_id and item.canonical_key == key:
             return item
-        await self._redis.hdel(self._k(f"chat_uid:{chat_id}"), uid)
+        await self._redis.hdel(self._k(f"chat_uid:{chat_id}"), key)
         return None
 
     async def get(self, watch_id: int) -> WatchItem | None:
@@ -218,15 +242,22 @@ class RedisWatchRepository:
             return None, raw_hidden == "1"
         return WatchItem.model_validate_json(raw_item), raw_hidden == "1"
 
-    async def find_by_uid_with_hidden(self, chat_id: int, uid: str) -> WatchItem | None:
-        raw_id = cast(str | None, await self._redis.hget(self._k(f"chat_uid:{chat_id}"), uid))
+    async def find_by_uid_with_hidden(
+        self,
+        chat_id: int,
+        uid: str,
+        *,
+        platform: Platform = Platform.FACEBOOK,
+    ) -> WatchItem | None:
+        key = canonical_target_key(platform, uid)
+        raw_id = cast(str | None, await self._redis.hget(self._k(f"chat_uid:{chat_id}"), key))
         if not raw_id:
             return None
         item, is_hidden = await self.get_with_hidden(chat_id, int(raw_id))
-        if item is not None and item.chat_id == chat_id and item.uid == uid:
+        if item is not None and item.chat_id == chat_id and item.canonical_key == key:
             item.is_hidden = is_hidden
             return item
-        await self._redis.hdel(self._k(f"chat_uid:{chat_id}"), uid)
+        await self._redis.hdel(self._k(f"chat_uid:{chat_id}"), key)
         return None
 
     async def update(
@@ -246,7 +277,7 @@ class RedisWatchRepository:
         die_key = self._k("watches:die")
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.set(self._k(f"watch:{item.id}"), item.model_dump_json(), ex=item_ttl)
-            pipe.hset(uid_key, item.uid, str(item.id))
+            pipe.hset(uid_key, item.canonical_key, str(item.id))
             pipe.expire(uid_key, container_ttl)
             pipe.expire(chat_key, container_ttl)
             if previous_status is not None and previous_status != item.status:
@@ -277,7 +308,7 @@ class RedisWatchRepository:
             )
             pipe.srem(self._k("watches:active"), str(item.id))
             pipe.srem(self._k("watches:die"), str(item.id))
-            pipe.hdel(self._k(f"chat_uid:{item.chat_id}"), item.uid)
+            pipe.hdel(self._k(f"chat_uid:{item.chat_id}"), item.canonical_key)
             await pipe.execute()
 
     async def count_active_die(self, chat_id: int, *, now: datetime | None = None) -> int:
@@ -470,21 +501,33 @@ class WatchService:
         self._concurrency = max(1, concurrency)
         self._notify_lock_ttl_seconds = max(30, notify_lock_ttl_seconds)
 
-    async def resolve_input_uid(self, raw: str) -> str | None:
-        uid = extract_uid(raw)
-        if uid:
-            return uid
+    async def resolve_input_target(self, raw: str) -> tuple[Platform, str] | None:
+        target = extract_target(raw)
+        if target is not None:
+            return target
         fb_url = extract_fb_url(raw)
         if fb_url:
-            return await self._checker.resolve_uid_from_url(fb_url)
+            uid = await self._checker.resolve_uid_from_url(fb_url)
+            if uid:
+                return Platform.FACEBOOK, uid
         return None
 
-    async def find_by_uid(self, chat_id: int, uid: str) -> WatchItem | None:
-        return await self._repo.find_by_uid_with_hidden(chat_id, uid)
+    async def resolve_input_uid(self, raw: str) -> str | None:
+        target = await self.resolve_input_target(raw)
+        return target[1] if target is not None else None
+
+    async def find_by_uid(
+        self,
+        chat_id: int,
+        uid: str,
+        *,
+        platform: Platform = Platform.FACEBOOK,
+    ) -> WatchItem | None:
+        return await self._repo.find_by_uid_with_hidden(chat_id, uid, platform=platform)
 
     async def add_watch(self, chat_id: int, user_id: int, raw_args: str) -> WatchItem:
         first_part = raw_args.split("|", 1)[0].strip()
-        if first_part and not extract_uid(first_part):
+        if first_part and extract_target(first_part) is None:
             fb_url = extract_fb_url(first_part)
             if fb_url:
                 resolved = await self._checker.resolve_uid_from_url(fb_url)
@@ -497,41 +540,51 @@ class WatchService:
                 rest = raw_args.split("|", 1)[1] if "|" in raw_args else ""
                 raw_args = f"{resolved} | {rest}" if rest else resolved
         parsed = parse_add_line(raw_args)
-        add_lock_key = f"add:{chat_id}:{parsed.uid}"
+        platform = parsed.platform
+        target_key = canonical_target_key(platform, parsed.uid)
+        add_lock_key = f"add:{chat_id}:{target_key}"
         lock_acquired = False
         if self._lock is not None:
             lock_acquired = await self._lock.acquire_lock(add_lock_key, ttl_seconds=15)
             if not lock_acquired:
-                existing_now = await self._repo.find_by_uid_with_hidden(chat_id, parsed.uid)
+                existing_now = await self._repo.find_by_uid_with_hidden(
+                    chat_id, parsed.uid, platform=platform
+                )
                 if existing_now is not None:
                     raise DuplicateWatchError(existing_now)
-                raise ValueError("UID này đang được xử lý, vui lòng thử lại sau giây lát.")
+                raise ValueError("Tài khoản này đang được xử lý, vui lòng thử lại sau giây lát.")
 
         async def _count_active() -> int:
             if self._max_active_per_chat > 0:
                 return await self._repo.count_active_watches(chat_id)
             return 0
 
-        # Run Redis pre-checks, live Facebook check, and profile head stream concurrently
-        profile_task = asyncio.create_task(self._checker.fetch_profile_info(parsed.uid))
+        # For FB, run profile head stream concurrently; for IG/TT, check() already populates profile cache
+        profile_task = (
+            asyncio.create_task(self._checker.fetch_profile_info(parsed.uid, platform=platform))
+            if platform == Platform.FACEBOOK
+            else None
+        )
         try:
             existing, active_count, is_hidden, res = await asyncio.gather(
-                self._repo.find_by_uid(chat_id, parsed.uid),
+                self._repo.find_by_uid(chat_id, parsed.uid, platform=platform),
                 _count_active(),
                 self._repo.get_chat_hidden(chat_id),
-                self._checker.check(parsed.uid),
+                self._checker.check(parsed.uid, platform=platform),
             )
             if existing is not None:
-                profile_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await profile_task
+                if profile_task is not None:
+                    profile_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await profile_task
                 existing.is_hidden = is_hidden
                 raise DuplicateWatchError(existing)
 
             if self._max_active_per_chat > 0 and active_count >= self._max_active_per_chat:
-                profile_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await profile_task
+                if profile_task is not None:
+                    profile_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await profile_task
                 raise ValueError(
                     f"Chat đã đạt giới hạn {self._max_active_per_chat} kèo đang theo dõi."
                 )
@@ -539,13 +592,28 @@ class WatchService:
             initial_status = (
                 WatchStatus.LIVE if res.outcome == CheckOutcome.LIVE else WatchStatus.DIE
             )
+            store_uid = parsed.uid
+            username = res.username or ("" if parsed.uid.isdigit() else parsed.uid)
+            platform_uid = res.platform_uid or (parsed.uid if parsed.uid.isdigit() else "")
+            if platform == Platform.TIKTOK and res.platform_uid:
+                store_uid = res.platform_uid
+                dup_by_uid = await self._repo.find_by_uid(chat_id, store_uid, platform=platform)
+                if dup_by_uid is not None:
+                    dup_by_uid.is_hidden = is_hidden
+                    raise DuplicateWatchError(dup_by_uid)
+
             fb_name = ""
             avatar_url = ""
             if initial_status == WatchStatus.LIVE:
-                fetched_name, fetched_avatar = await profile_task
+                if profile_task is not None:
+                    fetched_name, fetched_avatar = await profile_task
+                else:
+                    fetched_name, fetched_avatar = await self._checker.fetch_profile_info(
+                        store_uid, platform=platform
+                    )
                 fb_name = fetched_name or ""
                 avatar_url = fetched_avatar or ""
-            else:
+            elif profile_task is not None:
                 profile_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await profile_task
@@ -553,7 +621,10 @@ class WatchService:
             item = await self._repo.create(
                 chat_id=chat_id,
                 owner_user_id=user_id,
-                uid=parsed.uid,
+                uid=store_uid,
+                platform=platform,
+                username=username,
+                platform_uid=platform_uid,
                 fb_name=fb_name,
                 avatar_url=avatar_url,
                 note=parsed.note,
@@ -564,7 +635,7 @@ class WatchService:
             item.is_hidden = is_hidden
             return item
         except BaseException:
-            if not profile_task.done():
+            if profile_task is not None and not profile_task.done():
                 profile_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await profile_task
@@ -632,8 +703,10 @@ class WatchService:
     async def fetch_avatar_bytes(self, url: str) -> bytes | None:
         return await self._checker.fetch_avatar_bytes(url)
 
-    async def fetch_profile_info(self, uid: str) -> tuple[str | None, str | None]:
-        return await self._checker.fetch_profile_info(uid)
+    async def fetch_profile_info(
+        self, uid: str, *, platform: Platform = Platform.FACEBOOK
+    ) -> tuple[str | None, str | None]:
+        return await self._checker.fetch_profile_info(uid, platform=platform)
 
     async def save_profile_snapshot(
         self,
@@ -715,7 +788,7 @@ class WatchService:
             if (item is not None and item.chat_id == chat_id)
             else await self._require_owned(chat_id, watch_id)
         )
-        res = await self._checker.check(target.uid)
+        res = await self._checker.check(target.uid, platform=target.platform)
         next_status = WatchStatus.LIVE if res.outcome == CheckOutcome.LIVE else WatchStatus.DIE
         return await self.mark_status(chat_id, watch_id, next_status, item=target)
 
@@ -743,19 +816,19 @@ class WatcherScanService:
         if not items:
             return 0
 
-        # Deduplicate by UID so multiple chats watching the same UID only trigger 1 check
-        grouped: dict[str, list[WatchItem]] = {}
+        # Deduplicate by (platform, uid) so multiple chats watching the same account only trigger 1 check
+        grouped: dict[tuple[Platform, str], list[WatchItem]] = {}
         for item in items:
-            grouped.setdefault(item.uid, []).append(item)
+            grouped.setdefault((item.platform, item.uid), []).append(item)
 
         sem = asyncio.Semaphore(self._concurrency)
         error_count = 0
 
-        async def _scan_uid(uid: str, uid_items: list[WatchItem]) -> int:
+        async def _scan_target(platform: Platform, uid: str, uid_items: list[WatchItem]) -> int:
             nonlocal error_count
             try:
                 async with sem:
-                    res = await self._checker.check(uid)
+                    res = await self._checker.check(uid, platform=platform)
                 if res.outcome == CheckOutcome.ERROR:
                     error_count += 1
                     return 0
@@ -769,10 +842,11 @@ class WatcherScanService:
                     return 0
 
                 # Layer-2 double verification outside semaphore so verify_delay never blocks scans
-                verified = await self._checker.verify_live(uid)
+                verified = await self._checker.verify_live(uid, platform=platform)
                 if verified.outcome != res.outcome:
                     logger.info(
-                        "watcher_double_verify_rejected uid=%s target=%s watch_ids=%s second_outcome=%s",
+                        "watcher_double_verify_rejected platform=%s uid=%s target=%s watch_ids=%s second_outcome=%s",
+                        platform.value,
                         uid,
                         res.outcome.value,
                         [it.id for it in changed_items],
@@ -783,7 +857,9 @@ class WatcherScanService:
                 fb_name: str | None = None
                 avatar_url: str | None = None
                 if res.outcome == CheckOutcome.LIVE:
-                    fb_name, avatar_url = await self._checker.fetch_profile_info(uid)
+                    fb_name, avatar_url = await self._checker.fetch_profile_info(
+                        uid, platform=platform
+                    )
 
                 now = datetime.now(UTC)
                 count = 0
@@ -812,6 +888,10 @@ class WatcherScanService:
                             latest.fb_name = fb_name
                         if avatar_url:
                             latest.avatar_url = avatar_url
+                        if verified.username or res.username:
+                            latest.username = verified.username or res.username
+                        if verified.platform_uid or res.platform_uid:
+                            latest.platform_uid = verified.platform_uid or res.platform_uid
                     else:
                         latest.die_detected_at = now
                     latest.is_hidden = is_hidden
@@ -838,7 +918,10 @@ class WatcherScanService:
                 return 0
 
         results = await asyncio.gather(
-            *(_scan_uid(uid, uid_items) for uid, uid_items in grouped.items())
+            *(
+                _scan_target(platform, uid, uid_items)
+                for (platform, uid), uid_items in grouped.items()
+            )
         )
         notified = sum(results)
         if error_count > 0:

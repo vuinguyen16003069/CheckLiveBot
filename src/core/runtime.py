@@ -65,7 +65,7 @@ async def run_bot(settings: Settings) -> None:
     if not settings.bot_token:
         raise RuntimeError("BOT_TOKEN is required. Copy .env.example to .env and set BOT_TOKEN.")
 
-    redis = create_redis_client(settings.redis_url)
+    redis = create_redis_client(settings.redis_url, ssl_verify=settings.redis_ssl_verify)
     try:
         await asyncio.wait_for(redis.ping(), timeout=10.0)
     except Exception:

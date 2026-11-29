@@ -19,9 +19,9 @@ from aiogram.types import (
     Message,
 )
 
-from src.core.ports import FacebookCheckerPort
+from src.core.ports import FacebookCheckerPort, Platform, canonical_target_key
 from src.core.telegram import is_actor_authorized
-from src.modules.bulk.domain import extract_uid
+from src.modules.bulk.domain import extract_target
 from src.modules.watch.domain import (
     WatchItem,
     WatchStatus,
@@ -51,6 +51,59 @@ from src.modules.watch.ui import (
 
 logger = logging.getLogger(__name__)
 
+# --- [Hàm tiện ích] ---
+
+
+def _user_id(message: Message) -> int:
+    return message.from_user.id if message.from_user else 0
+
+
+async def _callback_message(query: CallbackQuery) -> Message | None:
+    if isinstance(query.message, Message):
+        return query.message
+    await query.answer()
+    return None
+
+
+async def _safe_edit(
+    message: Message,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    with contextlib.suppress(TelegramBadRequest):
+        if message.photo:
+            await message.edit_caption(caption=text, reply_markup=reply_markup)
+        else:
+            await message.edit_text(text, reply_markup=reply_markup, disable_web_page_preview=True)
+
+
+def _back_keyboard(item: WatchItem) -> InlineKeyboardMarkup:
+    return build_watch_keyboard(item, back_status="ALL", back_page=1)
+
+
+def _duplicate_keyboard(watch_id: int, *, in_wizard: bool) -> InlineKeyboardMarkup:
+    row = [
+        InlineKeyboardButton(
+            text=f"📌 Mở kèo #{watch_id}",
+            callback_data=WatchActionCallback(action="open", watch_id=watch_id).pack(),
+        )
+    ]
+    if in_wizard:
+        row.append(
+            InlineKeyboardButton(
+                text="❌ Hủy",
+                callback_data=WizardCallback(action="cancel").pack(),
+            )
+        )
+    return InlineKeyboardMarkup(inline_keyboard=[row])
+
+
+def _duplicate_view(exc: DuplicateWatchError) -> tuple[str, InlineKeyboardMarkup]:
+    return (
+        f"⚠️ {exc}\nBấm nút dưới để mở kèo cũ:",
+        _duplicate_keyboard(exc.existing.id, in_wizard=False),
+    )
+
 
 async def _resolve_watch_photo(
     item: WatchItem,
@@ -70,6 +123,196 @@ async def _resolve_watch_photo(
         if avatar_bytes:
             return BufferedInputFile(avatar_bytes, filename=f"{item.uid}.jpg")
     return None
+
+
+async def _answer_watch_card(
+    message: Message,
+    item: WatchItem,
+    *,
+    title: str | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    watch_service: WatchService | None = None,
+) -> None:
+    text = format_watch_card(item, title=title)
+    if item.avatar_file_id:
+        try:
+            await message.answer_photo(
+                photo=item.avatar_file_id,
+                caption=text,
+                reply_markup=reply_markup,
+                has_spoiler=item.is_hidden,
+            )
+            return
+        except TelegramBadRequest as exc:
+            logger.warning(
+                "watch_card_cached_photo_failed watch_id=%s uid=%s error=%s",
+                item.id,
+                item.uid,
+                exc,
+            )
+
+    if item.status != WatchStatus.DIE:
+        fetch_bytes = watch_service.fetch_avatar_bytes if watch_service is not None else None
+        refresh_profile = watch_service.fetch_profile_info if watch_service is not None else None
+        old_name = item.fb_name
+        old_url = item.avatar_url
+        photo = await _resolve_watch_photo(item, fetch_bytes, refresh_profile)
+        text = format_watch_card(item, title=title)
+        if photo is not None:
+            try:
+                sent = await message.answer_photo(
+                    photo=photo,
+                    caption=text,
+                    reply_markup=reply_markup,
+                    has_spoiler=item.is_hidden,
+                )
+                if sent.photo and watch_service is not None:
+                    with contextlib.suppress(Exception):
+                        await watch_service.save_profile_snapshot(
+                            item,
+                            fb_name=item.fb_name if item.fb_name != old_name else None,
+                            avatar_url=item.avatar_url if item.avatar_url != old_url else None,
+                            avatar_file_id=sent.photo[-1].file_id,
+                        )
+                return
+            except TelegramBadRequest as exc:
+                logger.warning(
+                    "watch_card_photo_failed watch_id=%s uid=%s error=%s",
+                    item.id,
+                    item.uid,
+                    exc,
+                )
+    await message.answer(text, reply_markup=reply_markup)
+
+
+async def _load_draft(state: FSMContext) -> DealDraft:
+    data = await state.get_data()
+    return DealDraft.model_validate(data.get("wizard_draft", {}))
+
+
+async def _save_draft(state: FSMContext, step: int, draft: DealDraft) -> None:
+    await state.set_state(
+        {
+            1: WizardStates.waiting_uid,
+            2: WizardStates.waiting_note,
+            3: WizardStates.waiting_price,
+            4: WizardStates.waiting_faq,
+        }[step]
+    )
+    await state.update_data(wizard_draft=draft.model_dump())
+
+
+def _step_view(step: int, draft: DealDraft) -> tuple[str, InlineKeyboardMarkup]:
+    is_edit = draft.edit_watch_id is not None
+    min_step = 2 if is_edit else 1
+    return format_wizard_step(step, draft), build_wizard_keyboard(
+        step=step, min_step=min_step, is_edit=is_edit
+    )
+
+
+async def _show(
+    message: Message,
+    bot: Bot | None,
+    draft: DealDraft,
+    text: str,
+    markup: InlineKeyboardMarkup,
+) -> Message | None:
+    if bot is not None and draft.wizard_message_id is not None:
+        try:
+            await bot.edit_message_text(
+                chat_id=message.chat.id,
+                message_id=draft.wizard_message_id,
+                text=text,
+                reply_markup=markup,
+            )
+        except TelegramBadRequest:
+            pass
+        else:
+            with contextlib.suppress(TelegramBadRequest):
+                await message.delete()
+            return None
+    return await message.answer(text, reply_markup=markup)
+
+
+async def _start_wizard(
+    message: Message,
+    state: FSMContext,
+    draft: DealDraft,
+    *,
+    step: int,
+    edit_existing: bool = False,
+) -> None:
+    text, markup = _step_view(step, draft)
+    if edit_existing:
+        await _safe_edit(message, text, markup)
+        draft.wizard_message_id = message.message_id
+    else:
+        draft.wizard_message_id = (await message.answer(text, reply_markup=markup)).message_id
+    await _save_draft(state, step, draft)
+
+
+async def _advance_wizard(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    draft: DealDraft,
+    *,
+    next_step: int,
+) -> None:
+    text, markup = _step_view(next_step, draft)
+    sent = await _show(message, bot, draft, text, markup)
+    if sent is not None:
+        draft.wizard_message_id = sent.message_id
+    await _save_draft(state, next_step, draft)
+
+
+async def _finalize_wizard(
+    message: Message,
+    state: FSMContext,
+    watch_service: WatchService,
+    draft: DealDraft,
+    user_id: int,
+    *,
+    edit_existing: bool = False,
+    bot: Bot | None = None,
+) -> None:
+    note = draft.note or "Theo dõi nhanh"
+    price = draft.price or "0"
+    await state.clear()
+
+    active_bot = bot or message.bot
+    if active_bot is not None:
+        with contextlib.suppress(Exception):
+            await active_bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+
+    async def show(text: str, markup: InlineKeyboardMarkup) -> None:
+        if edit_existing:
+            await _safe_edit(message, text, markup)
+        else:
+            await _show(message, bot, draft, text, markup)
+
+    try:
+        if draft.edit_watch_id is not None:
+            item = await watch_service.update_watch(
+                message.chat.id, draft.edit_watch_id, note=note, price=price, faq=draft.faq
+            )
+            title = "✅ Đã cập nhật kèo thành công!"
+        else:
+            target_token = canonical_target_key(draft.platform, draft.uid)
+            raw_line = " | ".join(part for part in (target_token, note, price, draft.faq) if part)
+            item = await watch_service.add_watch(message.chat.id, user_id, raw_line)
+            title = "✅ Đã thêm kèo thành công!"
+    except DuplicateWatchError as exc:
+        await show(*_duplicate_view(exc))
+        return
+    except ValueError as exc:
+        await message.answer(f"❌ {exc}")
+        return
+
+    await show(format_watch_card(item, title=title), build_watch_keyboard(item))
+
+
+# --- [Hàm chính] ---
 
 
 class TelegramWatchNotifier:
@@ -270,23 +513,26 @@ def create_watch_router(watch_service: WatchService) -> Router:
     @router.message(WizardStates.waiting_uid, F.text)
     async def wizard_step_uid(message: Message, state: FSMContext, bot: Bot) -> None:
         draft = await _load_draft(state)
-        uid = await watch_service.resolve_input_uid((message.text or "").strip())
-        if not uid:
+        resolved = await watch_service.resolve_input_target((message.text or "").strip())
+        if resolved is None:
             await message.answer(
-                "❌ UID chưa đúng (cần 1–20 chữ số, VD: <code>100045216769361</code> "
-                "hoặc link Facebook cá nhân).\n👉 Gửi lại <b>UID</b>:",
+                "❌ UID / Link chưa đúng (cần UID Facebook, link FB/IG/TikTok, "
+                "hoặc <code>ig:username</code> / <code>tt:username</code> / <code>tt:uid</code>).\n"
+                "👉 Gửi lại <b>UID / Link</b>:",
                 reply_markup=build_wizard_keyboard(step=1),
             )
             return
-        existing = await watch_service.find_by_uid(message.chat.id, uid)
+        platform, uid = resolved
+        existing = await watch_service.find_by_uid(message.chat.id, uid, platform=platform)
         if existing is not None:
             await message.answer(
-                f"⚠️ UID <code>{uid}</code> đã tồn tại ở kèo <b>#{existing.id}</b> "
-                f"({existing.status.value})!\n"
-                "👉 Gửi <b>UID khác</b> hoặc bấm nút dưới để mở kèo cũ:",
+                f"⚠️ <code>{canonical_target_key(platform, uid)}</code> đã tồn tại ở kèo "
+                f"<b>#{existing.id}</b> ({existing.status.value})!\n"
+                "👉 Gửi <b>tài khoản khác</b> hoặc bấm nút dưới để mở kèo cũ:",
                 reply_markup=_duplicate_keyboard(existing.id, in_wizard=True),
             )
             return
+        draft.platform = platform
         draft.uid = uid
         await _advance_wizard(message, state, bot, draft, next_step=2)
 
@@ -408,16 +654,18 @@ def create_watch_router(watch_service: WatchService) -> Router:
         ListLookupStates.waiting_uid,
         F.text,
         ~F.text.contains("\n"),
-        F.text.func(extract_uid),
+        F.text.func(extract_target),
     )
     async def handle_list_lookup(message: Message) -> None:
-        uid = extract_uid((message.text or "").strip())
-        if not uid:
+        target = extract_target((message.text or "").strip())
+        if target is None:
             return
-        item = await watch_service.find_by_uid(message.chat.id, uid)
+        platform, uid = target
+        item = await watch_service.find_by_uid(message.chat.id, uid, platform=platform)
         if item is None:
             await message.answer(
-                f"📭 Không tìm thấy kèo nào có UID <code>{uid}</code> trong danh sách."
+                f"📭 Không tìm thấy kèo nào có <code>{canonical_target_key(platform, uid)}</code> "
+                "trong danh sách."
             )
             return
         await _answer_watch_card(
@@ -438,16 +686,19 @@ def create_watch_router(watch_service: WatchService) -> Router:
         msg = await _callback_message(query)
         if msg is None:
             return
-        existing = await watch_service.find_by_uid(msg.chat.id, callback_data.uid)
+        platform = Platform(callback_data.platform)
+        existing = await watch_service.find_by_uid(
+            msg.chat.id, callback_data.uid, platform=platform
+        )
         if existing is not None:
             await msg.answer(
-                format_watch_card(existing, title="⚠️ UID này đã có trong danh sách!"),
+                format_watch_card(existing, title="⚠️ Tài khoản này đã có trong danh sách!"),
                 reply_markup=build_watch_keyboard(existing),
             )
-            await query.answer(f"⚠️ UID đã tồn tại ở kèo #{existing.id}!")
+            await query.answer(f"⚠️ Đã tồn tại ở kèo #{existing.id}!")
             return
-        await _start_wizard(msg, state, DealDraft(uid=callback_data.uid), step=2)
-        await query.answer("📝 Đã điền sẵn UID — nhập ghi chú nhé!")
+        await _start_wizard(msg, state, DealDraft(uid=callback_data.uid, platform=platform), step=2)
+        await query.answer("📝 Đã điền sẵn tài khoản — nhập ghi chú nhé!")
 
     @router.callback_query(ListPageCallback.filter())
     async def cb_list_page(
@@ -576,240 +827,3 @@ def create_watch_router(watch_service: WatchService) -> Router:
         await query.answer(toast)
 
     return router
-
-
-def _user_id(message: Message) -> int:
-    return message.from_user.id if message.from_user else 0
-
-
-async def _callback_message(query: CallbackQuery) -> Message | None:
-    if isinstance(query.message, Message):
-        return query.message
-    await query.answer()
-    return None
-
-
-def _back_keyboard(item: WatchItem) -> InlineKeyboardMarkup:
-    return build_watch_keyboard(item, back_status="ALL", back_page=1)
-
-
-async def _load_draft(state: FSMContext) -> DealDraft:
-    data = await state.get_data()
-    return DealDraft.model_validate(data.get("wizard_draft", {}))
-
-
-async def _save_draft(state: FSMContext, step: int, draft: DealDraft) -> None:
-    await state.set_state(
-        {
-            1: WizardStates.waiting_uid,
-            2: WizardStates.waiting_note,
-            3: WizardStates.waiting_price,
-            4: WizardStates.waiting_faq,
-        }[step]
-    )
-    await state.update_data(wizard_draft=draft.model_dump())
-
-
-def _step_view(step: int, draft: DealDraft) -> tuple[str, InlineKeyboardMarkup]:
-    is_edit = draft.edit_watch_id is not None
-    min_step = 2 if is_edit else 1
-    return format_wizard_step(step, draft), build_wizard_keyboard(
-        step=step, min_step=min_step, is_edit=is_edit
-    )
-
-
-async def _start_wizard(
-    message: Message,
-    state: FSMContext,
-    draft: DealDraft,
-    *,
-    step: int,
-    edit_existing: bool = False,
-) -> None:
-    text, markup = _step_view(step, draft)
-    if edit_existing:
-        await _safe_edit(message, text, markup)
-        draft.wizard_message_id = message.message_id
-    else:
-        draft.wizard_message_id = (await message.answer(text, reply_markup=markup)).message_id
-    await _save_draft(state, step, draft)
-
-
-async def _show(
-    message: Message,
-    bot: Bot | None,
-    draft: DealDraft,
-    text: str,
-    markup: InlineKeyboardMarkup,
-) -> Message | None:
-    if bot is not None and draft.wizard_message_id is not None:
-        try:
-            await bot.edit_message_text(
-                chat_id=message.chat.id,
-                message_id=draft.wizard_message_id,
-                text=text,
-                reply_markup=markup,
-            )
-        except TelegramBadRequest:
-            pass
-        else:
-            with contextlib.suppress(TelegramBadRequest):
-                await message.delete()
-            return None
-    return await message.answer(text, reply_markup=markup)
-
-
-async def _advance_wizard(
-    message: Message,
-    state: FSMContext,
-    bot: Bot,
-    draft: DealDraft,
-    *,
-    next_step: int,
-) -> None:
-    text, markup = _step_view(next_step, draft)
-    sent = await _show(message, bot, draft, text, markup)
-    if sent is not None:
-        draft.wizard_message_id = sent.message_id
-    await _save_draft(state, next_step, draft)
-
-
-async def _finalize_wizard(
-    message: Message,
-    state: FSMContext,
-    watch_service: WatchService,
-    draft: DealDraft,
-    user_id: int,
-    *,
-    edit_existing: bool = False,
-    bot: Bot | None = None,
-) -> None:
-    note = draft.note or "Theo dõi nhanh"
-    price = draft.price or "0"
-    await state.clear()
-
-    active_bot = bot or message.bot
-    if active_bot is not None:
-        with contextlib.suppress(Exception):
-            await active_bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
-
-    async def show(text: str, markup: InlineKeyboardMarkup) -> None:
-        if edit_existing:
-            await _safe_edit(message, text, markup)
-        else:
-            await _show(message, bot, draft, text, markup)
-
-    try:
-        if draft.edit_watch_id is not None:
-            item = await watch_service.update_watch(
-                message.chat.id, draft.edit_watch_id, note=note, price=price, faq=draft.faq
-            )
-            title = "✅ Đã cập nhật kèo thành công!"
-        else:
-            raw_line = " | ".join(part for part in (draft.uid, note, price, draft.faq) if part)
-            item = await watch_service.add_watch(message.chat.id, user_id, raw_line)
-            title = "✅ Đã thêm UID thành công!"
-    except DuplicateWatchError as exc:
-        await show(*_duplicate_view(exc))
-        return
-    except ValueError as exc:
-        await message.answer(f"❌ {exc}")
-        return
-
-    await show(format_watch_card(item, title=title), build_watch_keyboard(item))
-
-
-def _duplicate_view(exc: DuplicateWatchError) -> tuple[str, InlineKeyboardMarkup]:
-    return (
-        f"⚠️ {exc}\nBấm nút dưới để mở kèo cũ:",
-        _duplicate_keyboard(exc.existing.id, in_wizard=False),
-    )
-
-
-def _duplicate_keyboard(watch_id: int, *, in_wizard: bool) -> InlineKeyboardMarkup:
-    row = [
-        InlineKeyboardButton(
-            text=f"📌 Mở kèo #{watch_id}",
-            callback_data=WatchActionCallback(action="open", watch_id=watch_id).pack(),
-        )
-    ]
-    if in_wizard:
-        row.append(
-            InlineKeyboardButton(
-                text="❌ Hủy",
-                callback_data=WizardCallback(action="cancel").pack(),
-            )
-        )
-    return InlineKeyboardMarkup(inline_keyboard=[row])
-
-
-async def _answer_watch_card(
-    message: Message,
-    item: WatchItem,
-    *,
-    title: str | None = None,
-    reply_markup: InlineKeyboardMarkup | None = None,
-    watch_service: WatchService | None = None,
-) -> None:
-    text = format_watch_card(item, title=title)
-    if item.avatar_file_id:
-        try:
-            await message.answer_photo(
-                photo=item.avatar_file_id,
-                caption=text,
-                reply_markup=reply_markup,
-                has_spoiler=item.is_hidden,
-            )
-            return
-        except TelegramBadRequest as exc:
-            logger.warning(
-                "watch_card_cached_photo_failed watch_id=%s uid=%s error=%s",
-                item.id,
-                item.uid,
-                exc,
-            )
-
-    if item.status != WatchStatus.DIE:
-        fetch_bytes = watch_service.fetch_avatar_bytes if watch_service is not None else None
-        refresh_profile = watch_service.fetch_profile_info if watch_service is not None else None
-        old_name = item.fb_name
-        old_url = item.avatar_url
-        photo = await _resolve_watch_photo(item, fetch_bytes, refresh_profile)
-        text = format_watch_card(item, title=title)
-        if photo is not None:
-            try:
-                sent = await message.answer_photo(
-                    photo=photo,
-                    caption=text,
-                    reply_markup=reply_markup,
-                    has_spoiler=item.is_hidden,
-                )
-                if sent.photo and watch_service is not None:
-                    with contextlib.suppress(Exception):
-                        await watch_service.save_profile_snapshot(
-                            item,
-                            fb_name=item.fb_name if item.fb_name != old_name else None,
-                            avatar_url=item.avatar_url if item.avatar_url != old_url else None,
-                            avatar_file_id=sent.photo[-1].file_id,
-                        )
-                return
-            except TelegramBadRequest as exc:
-                logger.warning(
-                    "watch_card_photo_failed watch_id=%s uid=%s error=%s",
-                    item.id,
-                    item.uid,
-                    exc,
-                )
-    await message.answer(text, reply_markup=reply_markup)
-
-
-async def _safe_edit(
-    message: Message,
-    text: str,
-    reply_markup: InlineKeyboardMarkup | None = None,
-) -> None:
-    with contextlib.suppress(TelegramBadRequest):
-        if message.photo:
-            await message.edit_caption(caption=text, reply_markup=reply_markup)
-        else:
-            await message.edit_text(text, reply_markup=reply_markup, disable_web_page_preview=True)

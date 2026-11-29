@@ -22,7 +22,7 @@ def normalize_redis_url(url: str) -> str:
     return cleaned
 
 
-def create_redis_client(url: str) -> Redis:
+def create_redis_client(url: str, *, ssl_verify: bool = True) -> Redis:
     normalized = normalize_redis_url(url)
     kwargs: dict[str, Any] = {
         "decode_responses": True,
@@ -32,7 +32,7 @@ def create_redis_client(url: str) -> Redis:
         "health_check_interval": 30,
     }
     if normalized.lower().startswith("rediss://"):
-        kwargs["ssl_cert_reqs"] = "required"
+        kwargs["ssl_cert_reqs"] = "required" if ssl_verify else None
     return Redis.from_url(normalized, **kwargs)
 
 
@@ -45,7 +45,7 @@ class RedisLock:
         self._tokens: dict[tuple[str, int], str] = {}
 
     @staticmethod
-    def _slot(key: str) -> tuple[str, int]:
+    def _owner_key(key: str) -> tuple[str, int]:
         task = asyncio.current_task()
         return (key, id(task) if task is not None else 0)
 
@@ -58,12 +58,12 @@ class RedisLock:
             ex=ttl_seconds,
         )
         if acquired:
-            self._tokens[self._slot(key)] = token
+            self._tokens[self._owner_key(key)] = token
             return True
         return False
 
     async def release_lock(self, key: str) -> None:
-        token = self._tokens.pop(self._slot(key), None)
+        token = self._tokens.pop(self._owner_key(key), None)
         if token is None:
             return
         full_key = f"{self._prefix}:lock:{key}"

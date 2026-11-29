@@ -12,11 +12,12 @@ from src.core.ports import (
     BulkNotifierPort,
     CheckOutcome,
     FacebookCheckerPort,
+    Platform,
 )
 from src.modules.bulk.domain import (
     BulkSummary,
     extract_fb_url,
-    extract_uid,
+    extract_target,
     extract_uids_from_text,
     format_bulk_progress,
     format_bulk_summary,
@@ -84,46 +85,82 @@ class BulkCheckService:
             logger.info("bulk_job_cancel_requested job_id=%s chat_id=%s", jid, chat_id)
         return True
 
-    async def resolve_input_uid(self, raw_uid: str) -> str | None:
-        uid = extract_uid(raw_uid)
-        if uid:
-            return uid
+    async def resolve_input_target(self, raw_uid: str) -> tuple[Platform, str] | None:
+        target = extract_target(raw_uid)
+        if target is not None:
+            return target
         fb_url = extract_fb_url(raw_uid)
         if fb_url:
-            return await self._checker.resolve_uid_from_url(fb_url)
+            uid = await self._checker.resolve_uid_from_url(fb_url)
+            if uid:
+                return Platform.FACEBOOK, uid
         return None
 
+    async def resolve_input_uid(self, raw_uid: str) -> str | None:
+        target = await self.resolve_input_target(raw_uid)
+        return target[1] if target is not None else None
+
     async def check_single_uid(self, raw_uid: str) -> tuple[str, CheckOutcome]:
-        uid = await self._require_single_uid(raw_uid)
-        result = await self._checker.check(uid)
+        platform, uid = await self._require_single_target(raw_uid)
+        result = await self._checker.check(uid, platform=platform)
         return uid, result.outcome
 
-    async def check_single_uid_profile(
+    async def check_single_target_profile(
         self, raw_uid: str
-    ) -> tuple[str, CheckOutcome, str | None, str | None]:
-        uid = await self._require_single_uid(raw_uid)
+    ) -> tuple[Platform, str, CheckOutcome, str | None, str | None, str, str]:
+        platform, uid = await self._require_single_target(raw_uid)
 
-        profile_task = asyncio.create_task(self._checker.fetch_profile_info(uid))
+        profile_task = (
+            asyncio.create_task(self._checker.fetch_profile_info(uid, platform=platform))
+            if platform == Platform.FACEBOOK
+            else None
+        )
         try:
-            result = await self._checker.check(uid)
+            result = await self._checker.check(uid, platform=platform)
             if result.outcome != CheckOutcome.LIVE:
-                profile_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await profile_task
-                return uid, result.outcome, None, None
-            fb_name, avatar_url = await profile_task
-            return uid, result.outcome, fb_name, avatar_url
+                if profile_task is not None:
+                    profile_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await profile_task
+                return (
+                    platform,
+                    uid,
+                    result.outcome,
+                    None,
+                    None,
+                    result.username,
+                    result.platform_uid,
+                )
+            if profile_task is not None:
+                fb_name, avatar_url = await profile_task
+            else:
+                fb_name, avatar_url = await self._checker.fetch_profile_info(uid, platform=platform)
+            return (
+                platform,
+                uid,
+                result.outcome,
+                fb_name,
+                avatar_url,
+                result.username,
+                result.platform_uid,
+            )
         except BaseException:
-            if not profile_task.done():
+            if profile_task is not None and not profile_task.done():
                 profile_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await profile_task
             raise
 
-    async def _require_single_uid(self, raw_uid: str) -> str:
-        uid = await self.resolve_input_uid(raw_uid)
-        if uid:
-            return uid
+    async def check_single_uid_profile(
+        self, raw_uid: str
+    ) -> tuple[str, CheckOutcome, str | None, str | None]:
+        _, uid, outcome, fb_name, avatar_url, _, _ = await self.check_single_target_profile(raw_uid)
+        return uid, outcome, fb_name, avatar_url
+
+    async def _require_single_target(self, raw_uid: str) -> tuple[Platform, str]:
+        target = await self.resolve_input_target(raw_uid)
+        if target is not None:
+            return target
         if extract_fb_url(raw_uid) is not None:
             raise ValueError(
                 "Không lấy được UID từ link Facebook này — tài khoản có thể đã DIE, "
@@ -131,7 +168,8 @@ class BulkCheckService:
                 "👉 Vui lòng dán trực tiếp UID số (1–20 chữ số) để kiểm tra chính xác."
             )
         raise ValueError(
-            "Không tìm thấy UID hợp lệ (cần UID 1–20 chữ số hoặc link trang cá nhân Facebook công khai)."
+            "Không tìm thấy UID hợp lệ (hỗ trợ Facebook UID/link, "
+            "Instagram link hoặc <code>ig:username</code>, TikTok link hoặc <code>tt:username</code> / <code>tt:uid</code>)."
         )
 
     async def fetch_avatar_bytes(self, url: str) -> bytes | None:
@@ -258,7 +296,12 @@ class BulkCheckService:
         async def _worker() -> None:
             nonlocal done
             for target_uid in uid_iter:
-                res = await self._checker.check(target_uid)
+                parsed = extract_target(target_uid)
+                if parsed is not None:
+                    platform, ident = parsed
+                else:
+                    platform, ident = Platform.FACEBOOK, target_uid
+                res = await self._checker.check(ident, platform=platform)
                 if res.outcome == CheckOutcome.LIVE:
                     live_uids.append(target_uid)
                 elif res.outcome == CheckOutcome.DIE:

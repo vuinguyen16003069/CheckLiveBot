@@ -22,12 +22,12 @@ from aiogram.types import (
     Message,
 )
 
-from src.core.ports import CheckOutcome
+from src.core.ports import CheckOutcome, Platform, canonical_target_key
 from src.core.telegram import is_actor_authorized
 from src.modules.bulk.domain import (
     build_combined_result_file,
     extract_fb_url,
-    extract_uid,
+    extract_target,
     format_bulk_progress,
     format_single_check,
 )
@@ -36,9 +36,12 @@ from src.modules.watch.ui import ListLookupStates, QuickWatchCallback
 
 logger = logging.getLogger(__name__)
 
+# --- [Hàm tiện ích] ---
+
 
 class RecheckSingleCallback(CallbackData, prefix="rc"):
     uid: str
+    platform: str = Platform.FACEBOOK.value
 
 
 class CancelBulkCallback(CallbackData, prefix="cb"):
@@ -56,6 +59,128 @@ def build_bulk_progress_markup(job_id: str) -> InlineKeyboardMarkup:
             ]
         ]
     )
+
+
+def build_single_check_markup(
+    uid: str,
+    outcome: CheckOutcome,
+    *,
+    platform: Platform = Platform.FACEBOOK,
+) -> InlineKeyboardMarkup:
+    row: list[InlineKeyboardButton] = []
+    if outcome in (CheckOutcome.LIVE, CheckOutcome.DIE):
+        row.append(
+            InlineKeyboardButton(
+                text="➕ Lên kèo UID này",
+                callback_data=QuickWatchCallback(uid=uid, platform=platform.value).pack(),
+            )
+        )
+    row.append(
+        InlineKeyboardButton(
+            text="🔄 Check lại",
+            callback_data=RecheckSingleCallback(uid=uid, platform=platform.value).pack(),
+        )
+    )
+    return InlineKeyboardMarkup(inline_keyboard=[row])
+
+
+async def _send_single_photo(
+    message: Message,
+    bulk_service: BulkCheckService,
+    uid: str,
+    avatar_url: str,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup,
+) -> bool:
+    avatar_bytes = await bulk_service.fetch_avatar_bytes(avatar_url)
+    if not avatar_bytes:
+        logger.warning("bulk_single_avatar_empty uid=%s", uid)
+        return False
+    try:
+        await message.answer_photo(
+            photo=BufferedInputFile(avatar_bytes, filename=f"{uid}.jpg"),
+            caption=caption,
+            reply_markup=reply_markup,
+        )
+        return True
+    except TelegramBadRequest as exc:
+        logger.warning("bulk_single_photo_rejected uid=%s error=%s", uid, exc)
+        return False
+
+
+async def _reply_single_check(
+    message: Message,
+    bulk_service: BulkCheckService,
+    raw: str,
+) -> None:
+    if message.bot is not None:
+        with contextlib.suppress(Exception):
+            await message.bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+    try:
+        (
+            platform,
+            uid,
+            outcome,
+            fb_name,
+            avatar_url,
+            username,
+            platform_uid,
+        ) = await bulk_service.check_single_target_profile(raw)
+    except ValueError as exc:
+        await message.answer(f"❌ {exc}")
+        return
+    text = format_single_check(
+        uid,
+        outcome,
+        fb_name=fb_name,
+        platform=platform,
+        username=username,
+        platform_uid=platform_uid,
+    )
+    markup = build_single_check_markup(uid, outcome, platform=platform)
+    if (
+        outcome == CheckOutcome.LIVE
+        and avatar_url
+        and await _send_single_photo(message, bulk_service, uid, avatar_url, text, markup)
+    ):
+        return
+    await message.answer(text, reply_markup=markup)
+
+
+async def _start_bulk_prepared(
+    message: Message,
+    bulk_service: BulkCheckService,
+    job_id: str,
+    uids: Sequence[str],
+    *,
+    truncated: int = 0,
+) -> None:
+    if message.bot is None:
+        return
+
+    status_msg = await message.answer(
+        format_bulk_progress(
+            job_id=job_id,
+            done=0,
+            total=len(uids),
+            live=0,
+            die=0,
+            error=0,
+        ),
+        reply_markup=build_bulk_progress_markup(job_id),
+    )
+    bulk_service.start_bulk_uids(
+        job_id=job_id,
+        chat_id=message.chat.id,
+        status_message_id=status_msg.message_id,
+        uids=uids,
+        notifier=TelegramBulkNotifier(message.bot, job_id=job_id),
+        owner_user_id=message.from_user.id if message.from_user else 0,
+        truncated=truncated,
+    )
+
+
+# --- [Hàm chính] ---
 
 
 class TelegramBulkNotifier:
@@ -114,24 +239,6 @@ class TelegramBulkNotifier:
             )
 
 
-def build_single_check_markup(uid: str, outcome: CheckOutcome) -> InlineKeyboardMarkup:
-    row: list[InlineKeyboardButton] = []
-    if outcome in (CheckOutcome.LIVE, CheckOutcome.DIE):
-        row.append(
-            InlineKeyboardButton(
-                text="➕ Lên kèo UID này",
-                callback_data=QuickWatchCallback(uid=uid).pack(),
-            )
-        )
-    row.append(
-        InlineKeyboardButton(
-            text="🔄 Check lại",
-            callback_data=RecheckSingleCallback(uid=uid).pack(),
-        )
-    )
-    return InlineKeyboardMarkup(inline_keyboard=[row])
-
-
 def create_bulk_router(bulk_service: BulkCheckService) -> Router:
     """Single unified check router: /check, paste 1 UID, paste multi-line UIDs, or send .txt."""
     router = Router(name="bulk")
@@ -160,14 +267,28 @@ def create_bulk_router(bulk_service: BulkCheckService) -> Router:
             await query.answer()
             return
         try:
-            uid, outcome, fb_name, avatar_url = await bulk_service.check_single_uid_profile(
-                callback_data.uid
-            )
+            raw_target = canonical_target_key(Platform(callback_data.platform), callback_data.uid)
+            (
+                platform,
+                uid,
+                outcome,
+                fb_name,
+                avatar_url,
+                username,
+                platform_uid,
+            ) = await bulk_service.check_single_target_profile(raw_target)
         except ValueError as exc:
             await query.answer(str(exc), show_alert=True)
             return
-        text = format_single_check(uid, outcome, fb_name=fb_name)
-        markup = build_single_check_markup(uid, outcome)
+        text = format_single_check(
+            uid,
+            outcome,
+            fb_name=fb_name,
+            platform=platform,
+            username=username,
+            platform_uid=platform_uid,
+        )
+        markup = build_single_check_markup(uid, outcome, platform=platform)
         if msg.photo:
             if outcome == CheckOutcome.LIVE:
                 avatar_bytes = (
@@ -278,13 +399,12 @@ def create_bulk_router(bulk_service: BulkCheckService) -> Router:
         ~F.text.startswith("/"),
     )
     async def handle_smart_plain_text(message: Message, state: FSMContext) -> None:
-        """Paste 1 UID/FB link to check immediately, or 2+ UIDs to bulk check."""
+        """Paste 1 FB/IG/TikTok UID or link to check immediately, or 2+ lines to bulk check."""
         text = (message.text or "").strip()
         if not text:
             return
-        single = extract_uid(text)
-        if single:
-            await _reply_single_check(message, bulk_service, single)
+        if "\n" not in text and extract_target(text) is not None:
+            await _reply_single_check(message, bulk_service, text)
             return
         if extract_fb_url(text):
             await _reply_single_check(message, bulk_service, text)
@@ -308,84 +428,3 @@ def create_bulk_router(bulk_service: BulkCheckService) -> Router:
                 await _start_bulk_prepared(message, bulk_service, job_id, uids, truncated=truncated)
 
     return router
-
-
-async def _send_single_photo(
-    message: Message,
-    bulk_service: BulkCheckService,
-    uid: str,
-    avatar_url: str,
-    caption: str,
-    reply_markup: InlineKeyboardMarkup,
-) -> bool:
-    avatar_bytes = await bulk_service.fetch_avatar_bytes(avatar_url)
-    if not avatar_bytes:
-        logger.warning("bulk_single_avatar_empty uid=%s", uid)
-        return False
-    try:
-        await message.answer_photo(
-            photo=BufferedInputFile(avatar_bytes, filename=f"{uid}.jpg"),
-            caption=caption,
-            reply_markup=reply_markup,
-        )
-        return True
-    except TelegramBadRequest as exc:
-        logger.warning("bulk_single_photo_rejected uid=%s error=%s", uid, exc)
-        return False
-
-
-async def _reply_single_check(
-    message: Message,
-    bulk_service: BulkCheckService,
-    raw: str,
-) -> None:
-    if message.bot is not None:
-        with contextlib.suppress(Exception):
-            await message.bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
-    try:
-        uid, outcome, fb_name, avatar_url = await bulk_service.check_single_uid_profile(raw)
-    except ValueError as exc:
-        await message.answer(f"❌ {exc}")
-        return
-    text = format_single_check(uid, outcome, fb_name=fb_name)
-    markup = build_single_check_markup(uid, outcome)
-    if (
-        outcome == CheckOutcome.LIVE
-        and avatar_url
-        and await _send_single_photo(message, bulk_service, uid, avatar_url, text, markup)
-    ):
-        return
-    await message.answer(text, reply_markup=markup)
-
-
-async def _start_bulk_prepared(
-    message: Message,
-    bulk_service: BulkCheckService,
-    job_id: str,
-    uids: Sequence[str],
-    *,
-    truncated: int = 0,
-) -> None:
-    if message.bot is None:
-        return
-
-    status_msg = await message.answer(
-        format_bulk_progress(
-            job_id=job_id,
-            done=0,
-            total=len(uids),
-            live=0,
-            die=0,
-            error=0,
-        ),
-        reply_markup=build_bulk_progress_markup(job_id),
-    )
-    bulk_service.start_bulk_uids(
-        job_id=job_id,
-        chat_id=message.chat.id,
-        status_message_id=status_msg.message_id,
-        uids=uids,
-        notifier=TelegramBulkNotifier(message.bot, job_id=job_id),
-        owner_user_id=message.from_user.id if message.from_user else 0,
-        truncated=truncated,
-    )

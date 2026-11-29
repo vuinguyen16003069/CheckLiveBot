@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+# --- [Hàm tiện ích] ---
+
 
 def _load_env_file(path: Path = Path(".env")) -> dict[str, str]:
     if not path.is_file():
@@ -30,11 +32,37 @@ def _load_env_file(path: Path = Path(".env")) -> dict[str, str]:
     return values
 
 
+class _JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
+            "level": record.levelname.lower(),
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, ensure_ascii=False)
+
+
+class _ConsoleFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        ts = datetime.fromtimestamp(record.created, tz=UTC).strftime("%H:%M:%S")
+        base = f"{ts} [{record.levelname:<7}] {record.name}: {record.getMessage()}"
+        if record.exc_info:
+            return f"{base}\n{self.formatException(record.exc_info)}"
+        return base
+
+
+# --- [Hàm chính] ---
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     bot_token: str = Field(default="", alias="BOT_TOKEN")
     redis_url: str = Field(default="redis://localhost:6379/0", alias="REDIS_URL")
+    redis_ssl_verify: bool = Field(default=True, alias="REDIS_SSL_VERIFY")
     redis_key_prefix: str = Field(default="checklivebot", alias="REDIS_KEY_PREFIX")
 
     concurrency: int = Field(default=100, ge=1, le=500, alias="CONCURRENCY")
@@ -77,28 +105,6 @@ class Settings(BaseModel):
         if not raw:
             return []
         return [item.strip() for item in raw.split(",") if item.strip()]
-
-
-class _JsonFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:
-        payload: dict[str, Any] = {
-            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
-            "level": record.levelname.lower(),
-            "logger": record.name,
-            "message": record.getMessage(),
-        }
-        if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
-        return json.dumps(payload, ensure_ascii=False)
-
-
-class _ConsoleFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:
-        ts = datetime.fromtimestamp(record.created, tz=UTC).strftime("%H:%M:%S")
-        base = f"{ts} [{record.levelname:<7}] {record.name}: {record.getMessage()}"
-        if record.exc_info:
-            return f"{base}\n{self.formatException(record.exc_info)}"
-        return base
 
 
 def setup_logging(level: str = "INFO", log_format: Literal["console", "json"] = "console") -> None:

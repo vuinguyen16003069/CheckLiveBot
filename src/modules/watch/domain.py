@@ -6,7 +6,10 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
-from src.modules.bulk.domain import extract_uid
+from src.core.ports import Platform, canonical_target_key, platform_label, profile_url_for
+from src.modules.bulk.domain import extract_target
+
+# --- [Models] ---
 
 
 class WatchStatus(StrEnum):
@@ -21,6 +24,9 @@ class WatchItem(BaseModel):
     chat_id: int
     owner_user_id: int
     uid: str
+    platform: Platform = Platform.FACEBOOK
+    username: str = ""
+    platform_uid: str = ""
     fb_name: str = ""
     avatar_url: str = ""
     avatar_file_id: str = ""
@@ -34,6 +40,14 @@ class WatchItem(BaseModel):
     live_detected_at: datetime | None = None
     die_detected_at: datetime | None = None
     completed_at: datetime | None = None
+
+    @property
+    def canonical_key(self) -> str:
+        return canonical_target_key(self.platform, self.uid)
+
+    @property
+    def profile_url(self) -> str:
+        return profile_url_for(self.platform, self.uid, self.username)
 
     @property
     def is_active(self) -> bool:
@@ -59,9 +73,13 @@ class WatchStats(BaseModel):
 
 class ParsedWatchInput(BaseModel):
     uid: str
+    platform: Platform = Platform.FACEBOOK
     note: str
     price: str
     faq: str = ""
+
+
+# --- [Hàm tiện ích] ---
 
 
 def normalize_watch_fields(
@@ -83,27 +101,6 @@ def normalize_watch_fields(
     if len(cleaned_faq) > 128:
         raise ValueError("FAQ tối đa 128 ký tự.")
     return cleaned_note, cleaned_price, cleaned_faq
-
-
-def parse_add_line(raw: str) -> ParsedWatchInput:
-    """Single canonical format: UID | Ghi chú | Giá | FAQ (only UID is required)."""
-    text = raw.strip()
-    if not text:
-        raise ValueError(
-            "Thiếu dữ liệu. Dùng: <code>/add UID | Ghi chú | Giá | FAQ</code>\n"
-            "Hoặc gọn: <code>/add 100045216769361</code>"
-        )
-
-    parts = [part.strip() for part in text.split("|")]
-    uid = extract_uid(parts[0])
-    if not uid:
-        raise ValueError("UID không hợp lệ (cần 1–20 chữ số hoặc link Facebook cá nhân).")
-
-    raw_note = parts[1] if len(parts) >= 2 else ""
-    raw_price = parts[2] if len(parts) >= 3 else ""
-    raw_faq = parts[3] if len(parts) >= 4 else ""
-    note, price, faq = normalize_watch_fields(raw_note, raw_price, raw_faq)
-    return ParsedWatchInput(uid=uid, note=note, price=price, faq=faq)
 
 
 def format_duration(start: datetime, end: datetime) -> str:
@@ -137,6 +134,67 @@ def _spoiler(html_text: str, hidden: bool) -> str:
     return f"<tg-spoiler>{html_text}</tg-spoiler>" if hidden else html_text
 
 
+def _format_identity_part(item: WatchItem) -> str:
+    if item.platform == Platform.FACEBOOK:
+        uid_val = (
+            f"<tg-spoiler>{html.escape(item.uid)}</tg-spoiler>"
+            if item.is_hidden
+            else f"<code>{html.escape(item.uid)}</code>"
+        )
+        return f"<b>UID</b> {uid_val}"
+
+    tag = f"[{item.platform.value}]"
+    handle = (item.username or ("" if item.uid.isdigit() else item.uid)).lstrip("@")
+    num_uid = item.platform_uid or (item.uid if item.uid.isdigit() else "")
+    parts: list[str] = [f"<b>{tag}</b>"]
+    if handle:
+        parts.append(_spoiler(f"@{html.escape(handle)}", item.is_hidden))
+    if num_uid:
+        uid_val = (
+            f"<tg-spoiler>{html.escape(num_uid)}</tg-spoiler>"
+            if item.is_hidden
+            else f"<code>{html.escape(num_uid)}</code>"
+        )
+        parts.append(f"UID {uid_val}")
+    return " · ".join(parts) if len(parts) > 2 else " ".join(parts)
+
+
+def _format_list_note(note: str, max_len: int = 120) -> str:
+    cleaned = " ".join(note.split())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    # Word Joiner (\u2060) prevents Telegram from auto-linking emails/domains AND forbids mid-email line breaks
+    return html.escape(cleaned).replace("@", "@\u2060").replace(".", ".\u2060")
+
+
+# --- [Hàm chính] ---
+
+
+def parse_add_line(raw: str) -> ParsedWatchInput:
+    """Single canonical format: UID | Ghi chú | Giá | FAQ (only UID is required)."""
+    text = raw.strip()
+    if not text:
+        raise ValueError(
+            "Thiếu dữ liệu. Dùng: <code>/add UID | Ghi chú | Giá | FAQ</code>\n"
+            "Hoặc gọn: <code>/add 100045216769361</code>"
+        )
+
+    parts = [part.strip() for part in text.split("|")]
+    target = extract_target(parts[0])
+    if target is None:
+        raise ValueError(
+            "UID không hợp lệ (cần UID Facebook, link FB/IG/TikTok, "
+            "hoặc <code>ig:username</code> / <code>tt:username</code> / <code>tt:uid</code>)."
+        )
+    platform, uid = target
+
+    raw_note = parts[1] if len(parts) >= 2 else ""
+    raw_price = parts[2] if len(parts) >= 3 else ""
+    raw_faq = parts[3] if len(parts) >= 4 else ""
+    note, price, faq = normalize_watch_fields(raw_note, raw_price, raw_faq)
+    return ParsedWatchInput(uid=uid, platform=platform, note=note, price=price, faq=faq)
+
+
 def format_watch_card(item: WatchItem, title: str | None = None) -> str:
     if title is None:
         if item.status == WatchStatus.LIVE and item.live_detected_at is not None:
@@ -148,32 +206,29 @@ def format_watch_card(item: WatchItem, title: str | None = None) -> str:
     else:
         header = f"<b>{html.escape(title)}</b> <i>(#{item.id})</i>"
 
-    uid_val = (
-        f"<tg-spoiler>{html.escape(item.uid)}</tg-spoiler>"
-        if item.is_hidden
-        else f"<code>{html.escape(item.uid)}</code>"
-    )
+    id_part = _format_identity_part(item)
     note_val = _spoiler(html.escape(item.note), item.is_hidden)
     price_val = _spoiler(html.escape(_format_price(item.price)), item.is_hidden)
 
     if item.status == WatchStatus.LIVE:
         label = "đã Sống lại" if item.live_detected_at is not None else "LIVE (chờ DIE)"
-        uid_line = f"✅ <b>UID</b> {uid_val} - <b>{label}</b>"
+        uid_line = f"✅ {id_part} - <b>{label}</b>"
     elif item.status == WatchStatus.DIE:
         label = "đã DIE" if item.die_detected_at is not None else "DIE (chờ LIVE)"
-        uid_line = f"❌ <b>UID</b> {uid_val} - <b>{label}</b>"
+        uid_line = f"❌ {id_part} - <b>{label}</b>"
     elif item.status == WatchStatus.DONE:
-        uid_line = f"✅ <b>UID</b> {uid_val} - <b>DONE</b>"
+        uid_line = f"✅ {id_part} - <b>DONE</b>"
     else:
-        uid_line = f"❌ <b>UID</b> {uid_val} - <b>ĐÃ HỦY</b>"
+        uid_line = f"❌ {id_part} - <b>ĐÃ HỦY</b>"
 
+    name_label = f"Tên {platform_label(item.platform)}"
     lines = [header, "", uid_line]
     if item.fb_name:
         lines.append(
-            f"👤 <b>Tên Facebook:</b> {_spoiler(html.escape(item.fb_name), item.is_hidden)}"
+            f"👤 <b>{name_label}:</b> {_spoiler(html.escape(item.fb_name), item.is_hidden)}"
         )
     elif item.status == WatchStatus.DIE:
-        lines.append(f"👤 <b>Tên Facebook:</b> {_spoiler('UID DIE', item.is_hidden)}")
+        lines.append(f"👤 <b>{name_label}:</b> {_spoiler('UID DIE', item.is_hidden)}")
     lines.append(f"📝 <b>Ghi chú:</b> {note_val}")
     lines.append(f"💰 <b>Giá:</b> {price_val}")
 
@@ -210,14 +265,6 @@ def format_die_notification(item: WatchItem) -> str:
     return format_watch_card(item, title="🔔 THÔNG BÁO TÀI KHOẢN ĐÃ DIE!")
 
 
-def _format_list_note(note: str, max_len: int = 120) -> str:
-    cleaned = " ".join(note.split())
-    if len(cleaned) > max_len:
-        cleaned = cleaned[: max_len - 1].rstrip() + "…"
-    # Word Joiner (\u2060) prevents Telegram from auto-linking emails/domains AND forbids mid-email line breaks
-    return html.escape(cleaned).replace("@", "@\u2060").replace(".", ".\u2060")
-
-
 def format_watch_list(
     items: list[WatchItem],
     *,
@@ -250,10 +297,11 @@ def format_watch_list(
         else:
             uid_display = f"<code>{escaped_uid}</code>"
         price_display = html.escape(_format_price(item.price))
+        platform_part = f" [{item.platform.value}]" if item.platform != Platform.FACEBOOK else ""
         faq_part = f"  [{html.escape(item.faq)}]" if item.faq else ""
         note_display = _format_list_note(item.note)
         blocks.append(
-            f"{badge} <b>#\u200b{item.id}</b> · {uid_display} · <b>{price_display}</b>{faq_part}\n"
+            f"{badge} <b>#\u200b{item.id}</b>{platform_part} · {uid_display} · <b>{price_display}</b>{faq_part}\n"
             f"   └ {note_display}"
         )
     hint = (

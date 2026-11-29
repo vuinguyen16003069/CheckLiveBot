@@ -12,6 +12,7 @@ from aiogram.types import (
 )
 from pydantic import BaseModel
 
+from src.core.ports import Platform
 from src.modules.watch.domain import WatchItem, WatchStatus
 
 
@@ -33,6 +34,7 @@ class WatchActionCallback(CallbackData, prefix="w"):
 
 class QuickWatchCallback(CallbackData, prefix="qw"):
     uid: str
+    platform: str = Platform.FACEBOOK.value
 
 
 class ListPageCallback(CallbackData, prefix="lp"):
@@ -47,6 +49,7 @@ class WizardCallback(CallbackData, prefix="wz"):
 
 class DealDraft(BaseModel):
     uid: str = ""
+    platform: Platform = Platform.FACEBOOK
     note: str = ""
     price: str = ""
     faq: str = ""
@@ -171,7 +174,7 @@ def format_wizard_step(step: int, draft: DealDraft) -> str:
     else:
         header = "📌 <b>LÊN KÈO NHANH</b>"
         prompts = {
-            1: "🆔 <b>Bước 1/4 — Nhập UID</b> (hoặc dán link Facebook):",
+            1: "🆔 <b>Bước 1/4 — Nhập UID / Link</b> (Facebook, Instagram <code>ig:...</code> hoặc TikTok <code>tt:...</code>):",
             2: "📝 <b>Bước 2/4 — Nhập ghi chú</b> cho kèo (VD: <code>Kèo 1</code>):",
             3: "💰 <b>Bước 3/4 — Chọn nhanh giá bên dưới</b> hoặc gõ giá bất kỳ:",
             4: "❓ <b>Bước 4/4 — Chọn nhanh FAQ bên dưới</b> hoặc gõ lưu ý bất kỳ (gõ <code>-</code> để bỏ trống):",

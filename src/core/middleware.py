@@ -30,7 +30,13 @@ def _is_group_bot_interaction(message: Message) -> bool:
         text.startswith("/")
         or text in {"➕ Lên kèo", "📋 Danh sách", "🔎 Check nhanh", "📊 Thống kê"}
         or "\n" in text
-        or bool(re.search(r"(?:facebook|fb)\.com/|^\d{1,20}$", text, re.IGNORECASE))
+        or bool(
+            re.search(
+                r"(?:facebook|fb|instagram|tiktok)\.com/|^(?:ig|tt):[A-Za-z0-9._]{1,30}$|^\d{1,20}$",
+                text,
+                re.IGNORECASE,
+            )
+        )
     )
 
 

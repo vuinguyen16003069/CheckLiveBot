@@ -7,6 +7,14 @@ from typing import Protocol
 
 from pydantic import BaseModel, Field
 
+# --- [Models & Enums] ---
+
+
+class Platform(StrEnum):
+    FACEBOOK = "FB"
+    INSTAGRAM = "IG"
+    TIKTOK = "TT"
+
 
 class CheckOutcome(StrEnum):
     LIVE = "LIVE"
@@ -19,12 +27,54 @@ class UidCheckResult(BaseModel):
     outcome: CheckOutcome
     checked_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     detail: str | None = None
+    username: str = ""
+    platform_uid: str = ""
+
+
+# --- [Hàm tiện ích] ---
+
+
+def canonical_target_key(platform: Platform, identifier: str) -> str:
+    cleaned = identifier.strip()
+    if platform == Platform.FACEBOOK:
+        return cleaned
+    return f"{platform.value.lower()}:{cleaned.lower()}"
+
+
+def platform_label(platform: Platform) -> str:
+    return {
+        Platform.FACEBOOK: "Facebook",
+        Platform.INSTAGRAM: "Instagram",
+        Platform.TIKTOK: "TikTok",
+    }[platform]
+
+
+def profile_url_for(platform: Platform, identifier: str, username: str = "") -> str:
+    if platform == Platform.INSTAGRAM:
+        handle = (username or identifier).lstrip("@")
+        return f"https://www.instagram.com/{handle}/"
+    if platform == Platform.TIKTOK:
+        if username:
+            return f"https://www.tiktok.com/@{username.lstrip('@')}"
+        if identifier.isdigit():
+            return f"https://www.tiktok.com/share/user/{identifier}"
+        return f"https://www.tiktok.com/@{identifier.lstrip('@')}"
+    return f"https://www.facebook.com/profile.php?id={identifier}"
+
+
+# --- [Hàm chính] ---
 
 
 class FacebookCheckerPort(Protocol):
-    async def check(self, uid: str) -> UidCheckResult: ...
-    async def verify_live(self, uid: str) -> UidCheckResult: ...
-    async def fetch_profile_info(self, uid: str) -> tuple[str | None, str | None]: ...
+    async def check(
+        self, uid: str, *, platform: Platform = Platform.FACEBOOK
+    ) -> UidCheckResult: ...
+    async def verify_live(
+        self, uid: str, *, platform: Platform = Platform.FACEBOOK
+    ) -> UidCheckResult: ...
+    async def fetch_profile_info(
+        self, uid: str, *, platform: Platform = Platform.FACEBOOK
+    ) -> tuple[str | None, str | None]: ...
     async def fetch_avatar_bytes(self, url: str) -> bytes | None: ...
     async def resolve_uid_from_url(self, url: str) -> str | None: ...
     async def close(self) -> None: ...
