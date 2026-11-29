@@ -262,7 +262,6 @@ def format_single_check(
     platform_uid: str = "",
 ) -> str:
     label = platform_label(platform)
-    tag = "" if platform == Platform.FACEBOOK else f"[{platform.value}] "
     uid_html = f"<code>{html.escape(uid)}</code>"
     id_line = uid_html
     if platform == Platform.INSTAGRAM:
@@ -281,18 +280,17 @@ def format_single_check(
         id_line = f"UID {uid_html}"
 
     if outcome == CheckOutcome.LIVE:
-        status_line = f"✅ <b>{tag}{id_line}</b> - <b>LIVE</b>"
+        status_line = f"✅ <b>{id_line}</b> - <b>LIVE</b>"
         name_display = html.escape(fb_name) if fb_name else "Không công khai"
         return f"🔎 <b>Kiểm tra nhanh {label}</b>\n\n{status_line}\n👤 <b>Tên {label}:</b> {name_display}"
     if outcome == CheckOutcome.DIE:
         return (
             f"🔎 <b>Kiểm tra nhanh {label}</b>\n\n"
-            f"❌ <b>{tag}{id_line}</b> - <b>DIE</b>\n"
+            f"❌ <b>{id_line}</b> - <b>DIE</b>\n"
             f"👤 <b>Tên {label}:</b> UID DIE"
         )
     return (
-        f"🔎 <b>Kiểm tra nhanh {label}</b>\n\n"
-        f"⚠️ <b>{tag}{id_line}</b> - <b>LỖI MẠNG / KHÔNG XÁC ĐỊNH</b>"
+        f"🔎 <b>Kiểm tra nhanh {label}</b>\n\n⚠️ <b>{id_line}</b> - <b>LỖI MẠNG / KHÔNG XÁC ĐỊNH</b>"
     )
 
 

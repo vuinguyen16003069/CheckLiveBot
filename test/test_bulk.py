@@ -951,7 +951,7 @@ def test_format_single_check_all_platforms_and_xss_escaping() -> None:
         username="@alice",
         platform_uid="55481814376",
     )
-    assert "[IG]" in ig_live
+    assert "[IG]" not in ig_live
     assert "@alice" in ig_live
     assert "55481814376" in ig_live
     assert "&lt;script&gt;&amp;&quot;B&quot;" in ig_live
@@ -968,7 +968,7 @@ def test_format_single_check_all_platforms_and_xss_escaping() -> None:
         username="@kadusa38",
         platform_uid="7046049655025468417",
     )
-    assert "[TT]" in tt_both
+    assert "[TT]" not in tt_both
     assert "@kadusa38" in tt_both
     assert "Không công khai" in tt_both
 
