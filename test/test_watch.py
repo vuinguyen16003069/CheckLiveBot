@@ -118,15 +118,13 @@ def test_parse_add_line_duration_and_card_formatting() -> None:
     bare = parse_add_line("4")
     assert (bare.uid, bare.note, bare.price, bare.faq) == ("4", "Không có ghi chú", "0", "")
 
-    # Duration formatting across units + negative clamp
     t0 = datetime(2026, 1, 1, 10, 0, 0, tzinfo=UTC)
     assert format_duration(t0, t0 - timedelta(seconds=10)) == "0 giây"
     assert format_duration(t0, t0 + timedelta(seconds=42)) == "42 giây"
     assert format_duration(t0, t0 + timedelta(hours=2, minutes=15)) == "2 giờ 15 phút"
     assert format_duration(t0, t0 + timedelta(days=3, hours=4, minutes=5)) == "3 ngày 4 giờ 5 phút"
 
-    # Card formatting across all statuses, price formats, naive datetime & spoiler safety
-    naive_created = datetime(2026, 1, 1, 10, 0, 0)  # noqa: DTZ001
+    naive_created = datetime(2026, 1, 1, 10, 0, 0, tzinfo=UTC).replace(tzinfo=None)
     item = WatchItem(
         id=1,
         chat_id=10,
@@ -143,14 +141,12 @@ def test_parse_add_line_duration_and_card_formatting() -> None:
     assert "150.000đ" in card
     assert "<code>100012345678901</code>" in card
 
-    # Hidden mode must NEVER nest <code> inside <tg-spoiler>
     item.is_hidden = True
     hidden_card = format_watch_card(item)
     assert "<tg-spoiler>100012345678901</tg-spoiler>" in hidden_card
     assert "<tg-spoiler><code>" not in hidden_card
     assert "<b>Thời gian khởi tạo:</b> <tg-spoiler>" in hidden_card
 
-    # LIVE notification includes FAQ → LIVE and elapsed duration
     live_item = item.model_copy(
         update={
             "status": WatchStatus.LIVE,
@@ -165,7 +161,6 @@ def test_parse_add_line_duration_and_card_formatting() -> None:
     assert "282 → LIVE ✅" in live_text
     assert "30 phút" in live_text
     assert "0đ" in live_text
-    # Always displays created_at (10:00 UTC = 17:00:00 VN), NOT live_detected_at (17:30:00)
     assert "17:00:00 01/01/2026" in live_text
 
     done_card = format_watch_card(
@@ -307,11 +302,9 @@ async def test_watch_duplicate_rejection_cap_and_delete() -> None:
         await svc.add_watch(100, 1, "100099 | Khách mới | 50k")
     assert exc_info.value.existing.id == item1.id
 
-    # Active watch cap enforced at 1
     with pytest.raises(ValueError, match="đạt giới hạn 1 kèo đang theo dõi"):
         await svc.add_watch(100, 1, "100100 | Bị chặn cap | 10k")
 
-    # Deleting frees the cap and unlocks UID for re-adding
     await svc.delete_watch(100, item1.id)
     re_added = await svc.add_watch(100, 1, "100099 | Lên lại | 50k")
     assert re_added.uid == "100099"
@@ -339,20 +332,17 @@ async def test_watch_service_lifecycle_pagination_recheck_and_isolation() -> Non
         WatchStatus.DIE,
     )
 
-    # Cross-chat isolation on mark_status, update_watch, delete_watch
     with pytest.raises(ValueError, match="Không tìm thấy kèo"):
         await svc.mark_status(chat_id=200, watch_id=w1.id, new_status=WatchStatus.DONE)
     with pytest.raises(ValueError, match="Không tìm thấy kèo"):
         await svc.update_watch(200, w1.id, note="Hack", price="0", faq="")
 
-    # Global per-chat hide preference persists across all watches in chat 100 (365-day TTL)
     w1_hidden = await svc.set_hidden(chat_id=100, watch_id=w1.id, hidden=True)
     assert w1_hidden.is_hidden is True
     ttl_pref = await redis.ttl("test:pref:hidden:100")
     assert 364 * 86400 < ttl_pref <= 365 * 86400
     assert (await svc.get_watch(chat_id=100, watch_id=w2.id)).is_hidden is True
 
-    # update_watch preserves is_hidden and normalizes blanks / "-"
     w1_edited = await svc.update_watch(100, w1.id, note="Khách VIP mới", price="200k", faq="956")
     assert (w1_edited.note, w1_edited.price, w1_edited.faq, w1_edited.is_hidden) == (
         "Khách VIP mới",
@@ -366,7 +356,6 @@ async def test_watch_service_lifecycle_pagination_recheck_and_isolation() -> Non
     assert (await svc.set_hidden(chat_id=100, watch_id=w1.id, hidden=False)).is_hidden is False
     assert await redis.exists("test:pref:hidden:100") == 0
 
-    # Status transitions: DONE -> DIE -> CANCELLED
     w1_done = await svc.mark_status(chat_id=100, watch_id=w1.id, new_status=WatchStatus.DONE)
     assert w1_done.status == WatchStatus.DONE
     assert w1_done.completed_at is not None
@@ -375,7 +364,6 @@ async def test_watch_service_lifecycle_pagination_recheck_and_isolation() -> Non
     assert w1_resumed.status == WatchStatus.DIE
     assert w1_resumed.completed_at is None
 
-    # Multi-page pagination clamping (add 12 more items to chat 300)
     for i in range(12):
         uid = str(200000 + i)
         checker.mapping[uid] = CheckOutcome.DIE
@@ -400,7 +388,6 @@ async def test_watcher_double_verify_dedupe_and_lock() -> None:
     notifier = _StubNotifier()
     scanner = WatcherScanService(repo=repo, checker=checker, lock=lock, notifier=notifier)
 
-    # Empty scan returns 0 without calling checker
     assert await scanner.scan_once() == 0
     assert checker.check_calls == []
 
@@ -409,7 +396,6 @@ async def test_watcher_double_verify_dedupe_and_lock() -> None:
     await svc.add_watch(chat_id=200, user_id=2, raw_args="100011 | Same UID Chat 2 | 25k")
     await svc.add_watch(chat_id=100, user_id=1, raw_args="100012 | False Live | 30k")
 
-    # Pre-acquire lock for w_live_1 to verify RedisLock prevents duplicate alert
     assert await lock.acquire_lock(f"notify:{w_live_1.id}", ttl_seconds=60) is True
 
     checker.mapping["100010"] = CheckOutcome.ERROR
@@ -420,7 +406,6 @@ async def test_watcher_double_verify_dedupe_and_lock() -> None:
 
     checker.check_calls.clear()
     count = await scanner.scan_once()
-    # Only chat 200 gets notified because chat 100's notify lock was already held
     assert count == 1
     assert checker.check_calls.count("100011") == 1
     assert [n.chat_id for n in notifier.notified] == [200]
@@ -457,50 +442,42 @@ async def test_tiered_ttl_policy_lazy_prune_reopen_and_chat_uid_compaction() -> 
     w_cancel = await svc.mark_status(100, w_cancel.id, WatchStatus.CANCELLED)
     await svc.set_hidden(100, w_die.id, True)
 
-    # Verify exact tiered TTL per key type
-    assert await redis.ttl("test:seq:watch_id") == -1  # permanent
+    assert await redis.ttl("test:seq:watch_id") == -1
     assert 364 * 86400 < await redis.ttl("test:pref:hidden:100") <= 365 * 86400
     assert 89 * 86400 < await redis.ttl(f"test:watch:{w_die.id}") <= 90 * 86400
     assert 59 * 86400 < await redis.ttl(f"test:watch:{w_live.id}") <= 60 * 86400
     assert 29 * 86400 < await redis.ttl(f"test:watch:{w_done.id}") <= 30 * 86400
     assert 13 * 86400 < await redis.ttl(f"test:watch:{w_cancel.id}") <= 14 * 86400
 
-    # Container keys MUST stay at max watch TTL (90d), never shortened to 14d by CANCELLED
     assert 89 * 86400 < await redis.ttl("test:watches:chat:100") <= 90 * 86400
     assert 89 * 86400 < await redis.ttl("test:chat_uid:100") <= 90 * 86400
     assert 89 * 86400 < await redis.ttl("test:watches:active") <= 90 * 86400
     assert 13 * 86400 < await redis.ttl("test:watches:chat:100:status:CANCELLED") <= 14 * 86400
 
-    # Old DIE (created 85 days ago) turning LIVE gets a fresh 60d from live_detected_at
     w_die.created_at = datetime.now(UTC) - timedelta(days=85)
     w_die.status = WatchStatus.LIVE
     w_die.live_detected_at = datetime.now(UTC)
     await repo.update(w_die, previous_status=WatchStatus.DIE)
     assert 59 * 86400 < await redis.ttl(f"test:watch:{w_die.id}") <= 60 * 86400
 
-    # Reopening an old item back to DIE resets last_checked_at and grants a fresh 90d TTL
     reopened = await svc.mark_status(100, w_die.id, WatchStatus.DIE)
     assert reopened.status == WatchStatus.DIE
     assert 89 * 86400 < await redis.ttl(f"test:watch:{w_die.id}") <= 90 * 86400
 
-    # Simulate w_cancel aged 16 days (>14d) & w_done aged 35 days (>30d), with Redis TTL expired
     ts_16d = (datetime.now(UTC) - timedelta(days=16)).timestamp()
     ts_35d = (datetime.now(UTC) - timedelta(days=35)).timestamp()
     await redis.zadd("test:watches:chat:100:status:CANCELLED", {str(w_cancel.id): ts_16d})
     await redis.zadd("test:watches:chat:100:status:DONE", {str(w_done.id): ts_35d})
     await redis.delete(f"test:watch:{w_cancel.id}", f"test:watch:{w_done.id}")
 
-    # get_stats() prunes per-status cutoffs so total == die + live + done + cancelled
     stats = await svc.get_stats(100)
     assert (stats.total, stats.die, stats.live, stats.done, stats.cancelled) == (2, 1, 1, 0, 0)
 
-    # ALL tab lazily ZREMs items whose shorter status TTL expired before max_watch_days
     items, total, _ = await svc.list_watches(100)
     assert total == 2
     assert {it.id for it in items} == {w_die.id, w_live.id}
     assert await redis.zcard("test:watches:chat:100") == 2
 
-    # Inject >50 dead chat_uid entries -> get_stats() triggers opportunistic compaction
     async with redis.pipeline(transaction=False) as pipe:
         for i in range(60):
             pipe.hset("test:chat_uid:100", f"9000{i:03d}", str(9000 + i))
@@ -510,7 +487,6 @@ async def test_tiered_ttl_policy_lazy_prune_reopen_and_chat_uid_compaction() -> 
     remaining_uids = cast(dict[str, str], await redis.hgetall("test:chat_uid:100"))
     assert remaining_uids == {w_die.uid: str(w_die.id), w_live.uid: str(w_live.id)}
 
-    # Expired UID is unlocked for re-adding
     assert await svc.find_by_uid(100, "100004") is None
     re_added = await svc.add_watch(100, 1, "100004 | Re-added | 50k")
     assert re_added.uid == "100004"
@@ -613,7 +589,6 @@ async def test_watcher_isolates_transient_notify_failure_and_recheck_uses_lock()
     checker.mapping["100020"] = CheckOutcome.LIVE
     checker.verify_mapping["100020"] = (CheckOutcome.LIVE, "OK")
 
-    # 1st scan: chat 200 succeeds while chat 100 fails transiently -> chat 100 stays DIE & lock released
     assert await scanner.scan_once() == 1
     assert notifier.notified == [200]
     w_fail_after = await repo.get(w_fail.id)
@@ -623,12 +598,10 @@ async def test_watcher_isolates_transient_notify_failure_and_recheck_uses_lock()
     assert w_ok_after is not None
     assert w_ok_after.status == WatchStatus.LIVE
 
-    # 2nd scan: transient issue resolved -> chat 100 is notified without losing the alert
     notifier.fail_chat_100 = False
     assert await scanner.scan_once() == 1
     assert notifier.notified == [200, 100]
 
-    # Scanner respects shared RedisLock so it never duplicates a LIVE alert
     checker.mapping["100021"] = CheckOutcome.LIVE
     checker.verify_mapping["100021"] = (CheckOutcome.LIVE, "OK")
     assert await lock.acquire_lock(f"notify:{w_locked.id}", ttl_seconds=60) is True
@@ -676,7 +649,6 @@ async def test_telegram_watch_notifier_photo_file_id_fallback_retry_and_forbidde
 
     from src.modules.watch.handlers import TelegramWatchNotifier
 
-    # 1. Downloads avatar bytes via checker, sends BufferedInputFile, and caches returned file_id
     bot = AsyncMock(spec=Bot)
     bot.send_photo.return_value = MagicMock(photo=[MagicMock(file_id="cached_fid_1")])
     notifier = TelegramWatchNotifier(bot, checker=_StubChecker({}))
@@ -695,7 +667,6 @@ async def test_telegram_watch_notifier_photo_file_id_fallback_retry_and_forbidde
     bot.send_photo.assert_awaited_once()
     assert item.avatar_file_id == "cached_fid_1"
 
-    # 2. Cached file_id is reused directly; if Telegram rejects it, falls back cleanly to text
     bot2 = AsyncMock(spec=Bot)
     bad_req = TelegramBadRequest(method=SendPhoto(chat_id=10, photo="x"), message="wrong file id")
     bot2.send_photo.side_effect = bad_req
@@ -704,7 +675,6 @@ async def test_telegram_watch_notifier_photo_file_id_fallback_retry_and_forbidde
     bot2.send_photo.assert_awaited_once()
     bot2.send_message.assert_awaited_once()
 
-    # 3. Retries once on TelegramRetryAfter
     bot3 = AsyncMock(spec=Bot)
     bot3.send_message.side_effect = [
         TelegramRetryAfter(
@@ -718,7 +688,6 @@ async def test_telegram_watch_notifier_photo_file_id_fallback_retry_and_forbidde
     await TelegramWatchNotifier(bot3).notify_live(item_no_avt)
     assert bot3.send_message.await_count == 2
 
-    # 4. Swallows TelegramForbiddenError cleanly without raising
     bot4 = AsyncMock(spec=Bot)
     bot4.send_message.side_effect = TelegramForbiddenError(
         method=SendMessage(chat_id=10, text="hi"), message="bot was blocked"
@@ -795,7 +764,6 @@ async def test_watch_router_commands_wizard_and_callbacks_end_to_end() -> None:
 
     state = _MemFSM()
 
-    # 1. /help, /cancel, /stats, /list, reply shortcuts & dashboard callbacks
     m_help = _msg()
     await msg_handlers["cmd_help"](m_help, state)
     assert "Hướng dẫn sử dụng" in m_help.answer.call_args.args[0]
@@ -813,7 +781,6 @@ async def test_watch_router_commands_wizard_and_callbacks_end_to_end() -> None:
         await msg_handlers["handle_reply_shortcuts"](m_sc, state, bot)
         m_sc.answer.assert_awaited()
 
-    # 2. /add valid, duplicate, invalid + /start deep link w_<id> (found & not found)
     m_add = _msg()
     await msg_handlers["cmd_add"](
         m_add, CommandObject(prefix="/", command="add", args="100051 | VIP | 100k | 282"), state
@@ -844,7 +811,6 @@ async def test_watch_router_commands_wizard_and_callbacks_end_to_end() -> None:
     )
     assert "Không tìm thấy" in m_deep_404.answer.call_args.args[0]
 
-    # 3. Full 4-step Wizard flow (invalid UID -> duplicate UID -> valid UID -> note -> pick_price -> skip_faq)
     m_w = _msg()
     await msg_handlers["cmd_add"](m_w, CommandObject(prefix="/", command="add", args=""), state)
     await msg_handlers["wizard_step_uid"](_msg("bad_uid"), state, bot)
@@ -863,7 +829,6 @@ async def test_watch_router_commands_wizard_and_callbacks_end_to_end() -> None:
     assert created is not None
     assert (created.note, created.price, created.faq) == ("Khách mới v2", "300k", "282")
 
-    # 4. List lookup (found & not found), cb_list_page (text & photo), cb_quick_watch, cb_recheck_all
     m_lu_ok = _msg("100050")
     await msg_handlers["handle_list_lookup"](m_lu_ok)
     m_lu_ok.answer.assert_awaited_once()
@@ -886,7 +851,6 @@ async def test_watch_router_commands_wizard_and_callbacks_end_to_end() -> None:
     await cb_handlers["cb_quick_watch"](q_qw_new, QuickWatchCallback(uid="100099"), state)
     q_qw_new.answer.assert_awaited_once()
 
-    # 5. cb_watch_action: hide/show toggle spoiler via edit_media on photo; others edit_caption
     for act, expected_spoiler in (("hide", True), ("show", False)):
         m_photo = _msg(photo=[MagicMock(file_id="fid_1")])
         m_photo.edit_media = AsyncMock()
@@ -938,14 +902,11 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
     from src.modules.watch.handlers import _answer_watch_card, create_watch_router  # type: ignore[reportPrivateUsage]
     from src.modules.watch.ui import WizardCallback
 
-    # 1. WatchTtlPolicy validation
     with pytest.raises(ValueError, match="die_days must be >= 1"):
         WatchTtlPolicy(die_days=0)
     with pytest.raises(ValueError, match="seq_days must be >= 0"):
         WatchTtlPolicy(seq_days=-1)
 
-    # 2. Repository edge cases: seq_ttl > 0, stale chat_uid cleanup, list_die_items pruning,
-    #    empty compact_chat_uid, set_chat_hidden(False), set_chat_hidden_and_get missing
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     repo = RedisWatchRepository(redis, prefix="edge", ttl_policy=WatchTtlPolicy(seq_days=30))
     assert await repo.compact_chat_uid(999) == 0
@@ -961,7 +922,6 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
     )
     assert await redis.ttl("edge:seq:watch_id") > 0
 
-    # Inject stale watch IDs into watches:die (one deleted, one LIVE)
     live_item = await repo.create(
         chat_id=10,
         owner_user_id=1,
@@ -977,7 +937,6 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
     assert await redis.smembers("edge:watches:active") == {str(item.id), str(live_item.id)}
     assert "999999" not in await redis.smembers("edge:watches:die")
 
-    # Expire watch:{id} -> find_by_uid and find_by_uid_with_hidden prune stale chat_uid hash
     await redis.delete(f"edge:watch:{item.id}")
     assert await repo.find_by_uid(10, "100001") is None
     await redis.hset("edge:chat_uid:10", "100001", str(item.id))
@@ -989,7 +948,6 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
     assert await repo.get_chat_hidden(10) is False
     assert await repo.set_chat_hidden_and_get(10, 999999, True) is None
 
-    # 3. WatchService: add_watch cancels profile_task on check() error; recheck_chat target_uid & error isolation
     cancelled_uids: list[str] = []
 
     class _FailingChecker(_StubChecker):
@@ -1031,7 +989,6 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
     with pytest.raises(ValueError, match="Không tìm thấy kèo"):
         await svc.set_hidden(999, w80.id, True)
 
-    # WatcherScanService isolates unexpected checker exception
     scanner = WatcherScanService(
         repo=repo,
         checker=fail_checker,
@@ -1049,7 +1006,6 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
     )
     assert await scanner.scan_once() == 0
 
-    # 4. Handlers: _answer_watch_card BufferedInputFile upload + save_avatar_file_id + TelegramBadRequest fallback
     live_card_item = await repo.create(
         chat_id=30,
         owner_user_id=1,
@@ -1076,7 +1032,6 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
     await _answer_watch_card(m_card_fail, live_card_item, watch_service=svc)
     m_card_fail.answer.assert_awaited_once()
 
-    # Refresh expired/missing avatar_url via fetch_profile_info when opening LIVE card
     expired_item = await repo.create(
         chat_id=30,
         owner_user_id=1,
@@ -1108,7 +1063,6 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
     assert expired_item.avatar_url == "https://scontent.xx.fbcdn.net/avatar.jpg"
     assert expired_item.avatar_file_id == "fresh_fid"
 
-    # cb_wizard edge cases: expired draft, recover draft from text + pick_price + skip_faq, empty recheck_all
     router = create_watch_router(svc)
     cb_handlers = {h.callback.__name__: h.callback for h in router.callback_query.handlers}
 
@@ -1133,12 +1087,10 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
     await cb_handlers["cb_wizard"](q_expired, WizardCallback(action="skip_faq"), state)
     assert q_expired.answer.call_args.kwargs.get("show_alert") is True
 
-    # Non-Message callback returns cleanly
     q_no_msg = MagicMock(message=None, answer=AsyncMock())
     await cb_handlers["cb_wizard"](q_no_msg, WizardCallback(action="cancel"), state)
     q_no_msg.answer.assert_awaited_once()
 
-    # Concurrent add_watch with RedisLock prevents duplicate creation
     add_lock = RedisLock(redis, prefix="edge")
     locked_svc = WatchService(repo=repo, checker=fail_checker, lock=add_lock)
     assert await add_lock.acquire_lock("add:55:100099", ttl_seconds=15) is True
@@ -1151,7 +1103,6 @@ async def test_watch_service_repo_and_handler_edge_cases() -> None:
 
 @pytest.mark.asyncio
 async def test_watch_hardening_scan_race_all_ttl_length_caps_and_group_auth() -> None:
-    # 1. Field length validation in parse_add_line & WatchService.update_watch
     with pytest.raises(ValueError, match="400"):
         parse_add_line(f"10001 | {'n' * 401} | 50k | 282")
     with pytest.raises(ValueError, match="64"):
@@ -1163,7 +1114,6 @@ async def test_watch_hardening_scan_race_all_ttl_length_caps_and_group_auth() ->
     policy = WatchTtlPolicy(die_days=90, live_days=60, done_days=30, cancelled_days=14)
     repo = RedisWatchRepository(redis, prefix="hardening", ttl_policy=policy)
 
-    # 2. ALL list keeps a DIE item that turned LIVE at day 85 visible at day 95
     created = await repo.create(
         chat_id=10,
         owner_user_id=1,
@@ -1183,7 +1133,6 @@ async def test_watch_hardening_scan_race_all_ttl_length_caps_and_group_auth() ->
     assert total == 1
     assert [it.id for it in all_items] == [created.id]
 
-    # 3. scan_once() skips deleted/cancelled watches instead of resurrecting them
     class _RaceChecker:
         async def check(
             self, uid: str, *, platform: Platform = Platform.FACEBOOK
@@ -1198,7 +1147,6 @@ async def test_watch_hardening_scan_race_all_ttl_length_caps_and_group_auth() ->
         async def fetch_profile_info(
             self, uid: str, *, platform: Platform = Platform.FACEBOOK
         ) -> tuple[str | None, str | None]:
-            # Simulate user deleting the watch while HTTP check is in-flight
             await repo.delete(race_item)
             return "Race User", None
 
@@ -1242,7 +1190,6 @@ async def test_watch_hardening_scan_race_all_ttl_length_caps_and_group_auth() ->
     assert notifier.notified == []
     assert await repo.get(race_item.id) is None
 
-    # 4. Group authorization on destructive watch callbacks
     svc = WatchService(repo=repo, checker=_StubChecker({"100055": CheckOutcome.DIE}))
     group_item = await svc.add_watch(-100777, 10, "100055")
     router = create_watch_router(svc)
@@ -1292,7 +1239,6 @@ async def test_watch_hardening_scan_race_all_ttl_length_caps_and_group_auth() ->
 
 @pytest.mark.asyncio
 async def test_strict_watch_concurrency_ttl_validation_url_add_and_wizard_caps() -> None:
-    # 1. WatchTtlPolicy rejects invalid bounds & computes expiry_ts / clamped remaining_ttl
     with pytest.raises(ValueError, match="die_days"):
         WatchTtlPolicy(die_days=0)
     with pytest.raises(ValueError, match="seq_days"):
@@ -1315,7 +1261,6 @@ async def test_strict_watch_concurrency_ttl_validation_url_add_and_wizard_caps()
     assert policy.remaining_ttl(expired_item) == 1
     assert policy.expiry_ts(expired_item) < datetime.now(UTC).timestamp()
 
-    # 2. Concurrent add_watch for same UID in same chat under RedisLock creates EXACTLY 1 watch
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     lock = RedisLock(redis, prefix="strict_w")
     repo = RedisWatchRepository(redis, prefix="strict_w", ttl_policy=policy)
@@ -1344,7 +1289,6 @@ async def test_strict_watch_concurrency_ttl_validation_url_add_and_wizard_caps()
     assert total_500 == 1
     assert len(items_500) == 1
 
-    # 3. add_watch via vanity Facebook URL resolves UID & rejects unresolvable URL clearly
     via_url = await svc.add_watch(500, 1, "https://www.facebook.com/vuinguyen.2026 | VIP | 50k")
     assert via_url.uid == "100004030621748"
     assert (
@@ -1353,7 +1297,6 @@ async def test_strict_watch_concurrency_ttl_validation_url_add_and_wizard_caps()
     with pytest.raises(ValueError, match="Không lấy được UID từ link Facebook"):
         await svc.add_watch(500, 1, "https://www.facebook.com/unknown.dead.user | Note")
 
-    # 4. save_profile_snapshot & save_avatar_file_id update only when changed
     await svc.save_profile_snapshot(
         via_url,
         fb_name="Vui Nguyễn",
@@ -1366,9 +1309,8 @@ async def test_strict_watch_concurrency_ttl_validation_url_add_and_wizard_caps()
         "https://scontent.xx.fbcdn.net/v.jpg",
         "fid_1",
     )
-    await svc.save_avatar_file_id(reloaded, "fid_1")  # unchanged -> no-op
+    await svc.save_avatar_file_id(reloaded, "fid_1")
 
-    # 5. Concurrent scan_once() with shared RedisLock NEVER double-notifies the same watch
     checker.mapping["100088"] = CheckOutcome.LIVE
     checker.verify_mapping["100088"] = (CheckOutcome.LIVE, "Live User")
     notifier = _StubNotifier()
@@ -1377,7 +1319,6 @@ async def test_strict_watch_concurrency_ttl_validation_url_add_and_wizard_caps()
     assert c1 + c2 == 1
     assert len(notifier.notified) == 1
 
-    # 6. list_chat_items with status_filter on page=2 prunes expired items cleanly
     for idx in range(12):
         uid = str(800000 + idx)
         checker.mapping[uid] = CheckOutcome.DIE
@@ -1387,7 +1328,6 @@ async def test_strict_watch_concurrency_ttl_validation_url_add_and_wizard_caps()
     )
     assert (len(p2_items), p2_total, p2_pages) == (2, 12, 2)
 
-    # 7. Wizard step handlers strictly enforce 400 / 64 / 128 char limits without advancing state
     router = create_watch_router(svc)
     msg_handlers = {h.callback.__name__: h.callback for h in router.message.handlers}
     state = MagicMock()
@@ -1423,7 +1363,6 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     checker = _StubChecker({"300001": CheckOutcome.LIVE, "300002": CheckOutcome.DIE})
     svc = WatchService(repo=repo, checker=checker, lock=lock)
 
-    # 1. Adding a LIVE UID immediately enters watches:active without live_detected_at
     live_watch = await svc.add_watch(10, 1, "300001 | Via chính | 0 | 583 toàn vẹn")
     assert live_watch.status == WatchStatus.LIVE
     assert live_watch.live_detected_at is None
@@ -1433,7 +1372,6 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     assert "<b>UID</b> <code>300001</code> - <b>LIVE (chờ DIE)</b>" in format_watch_card(live_watch)
     assert [it.id for it in await repo.list_active_items()] == [live_watch.id]
 
-    # 2. Scanner ignores unchanged LIVE, rejects false DIE on double verify, notifies confirmed DIE
     notifier = _StubNotifier()
     scanner = WatcherScanService(repo=repo, checker=checker, lock=lock, notifier=notifier)
     assert await scanner.scan_once() == 0
@@ -1449,7 +1387,6 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     died = await svc.get_watch(10, live_watch.id)
     assert died.status == WatchStatus.DIE
     assert died.die_detected_at is not None
-    # Still actively watched until Done!
     assert [it.id for it in await repo.list_active_items()] == [live_watch.id]
     die_card = format_die_notification(died)
     assert "🔔 THÔNG BÁO TÀI KHOẢN ĐÃ DIE!" in die_card
@@ -1457,7 +1394,6 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     assert "583 toàn vẹn → DIE ❌" in die_card
     assert "Tiến trình:" not in die_card
 
-    # 3. Flipping back DIE -> LIVE notifies again once notify lock expires
     await redis.delete(f"cont:lock:notify:{live_watch.id}")
     checker.mapping["300001"] = CheckOutcome.LIVE
     checker.verify_mapping["300001"] = (CheckOutcome.LIVE, "Trang Linh")
@@ -1471,14 +1407,12 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     assert "583 toàn vẹn → LIVE ✅" in live_card
     assert "Tiến trình:" not in live_card
 
-    # 4. Marking DONE stops scanning; resume_watch re-checks and re-activates
     await svc.mark_status(10, live_watch.id, WatchStatus.DONE)
     assert await repo.list_active_items() == []
     resumed = await svc.resume_watch(10, live_watch.id)
     assert resumed.status == WatchStatus.LIVE
     assert [it.id for it in await repo.list_active_items()] == [live_watch.id]
 
-    # 5. Legacy watches:die compatibility (items in old set are still scanned via SUNION)
     legacy = await repo.create(
         chat_id=10,
         owner_user_id=1,
@@ -1492,7 +1426,6 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     await redis.sadd("cont:watches:die", str(legacy.id))
     assert legacy.id in {it.id for it in await repo.list_active_items()}
 
-    # 6. Cached avatar_file_id in _answer_watch_card sends directly without calling fetch_avatar_bytes
     cached_item = revived.model_copy(update={"avatar_file_id": "cached_fid_123"})
     fake_msg = MagicMock(spec=Message)
     fake_msg.answer_photo = AsyncMock()
@@ -1504,7 +1437,6 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     assert fake_msg.answer_photo.call_args.kwargs["photo"] == "cached_fid_123"
     svc_spy.fetch_avatar_bytes.assert_not_awaited()
 
-    # 7. P0 RedisLock task-scoped token prevents stale task from deleting another task's lock
     async def _task_a(ready: asyncio.Event, go_release: asyncio.Event) -> None:
         assert await lock.acquire_lock("shared_k", ttl_seconds=10) is True
         ready.set()
@@ -1518,14 +1450,13 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     ev_release = asyncio.Event()
     t_a = asyncio.create_task(_task_a(ev_ready, ev_release))
     await ev_ready.wait()
-    await redis.delete("cont:lock:shared_k")  # simulate TTL expiration of task A's lock
+    await redis.delete("cont:lock:shared_k")
     assert await asyncio.create_task(_task_b()) is True
     token_b = await redis.get("cont:lock:shared_k")
     ev_release.set()
     await t_a
     assert await redis.get("cont:lock:shared_k") == token_b
 
-    # 8. P2 BulkCheckService.reserve_chat & ProxyPool.healthy_count
     bulk_svc = BulkCheckService(checker=checker)
     assert bulk_svc.reserve_chat(999) is True
     assert bulk_svc.is_chat_busy(999) is True
@@ -1542,7 +1473,6 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     pool.report_success("http://p1:8080")
     assert pool.healthy_count() == 1
 
-    # 9. UI Wizard skip/keep buttons + short-TTL checker cache (skips ERROR & verify_live bypasses)
     from src.core.checker import CurlCffiFacebookChecker
 
     kb2_new = build_wizard_keyboard(step=2, is_edit=False)
@@ -1579,10 +1509,10 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     r2 = await cached_checker.check("4")
     assert r1.outcome == CheckOutcome.LIVE
     assert r2.outcome == CheckOutcome.LIVE
-    assert session.get.await_count == 1  # 2nd check served from 5s cache
+    assert session.get.await_count == 1
     r3 = await cached_checker.verify_live("4")
     assert r3.outcome == CheckOutcome.LIVE
-    assert session.get.await_count == 2  # verify_live always hits network
+    assert session.get.await_count == 2
     await cached_checker.close()
 
     await redis.aclose()
@@ -1650,7 +1580,6 @@ async def test_multi_platform_watch_ig_and_tiktok_uid_and_rename() -> None:
     checker = _MultiWatchChecker()
     svc = WatchService(repo=repo, checker=checker, lock=lock)
 
-    # 1. Add IG by link -> stores username + extracted profile_id
     ig_item = await svc.add_watch(
         10, 1, "https://www.instagram.com/vuinguyen16003069/ | Kèo IG | 50k | 282"
     )
@@ -1663,7 +1592,6 @@ async def test_multi_platform_watch_ig_and_tiktok_uid_and_rename() -> None:
     assert "55481814376" in ig_card
     assert "Tên Instagram:" in ig_card
 
-    # 2. Add TikTok by @username -> auto-promotes uid to permanent numeric TikTok UID!
     tt_item = await svc.add_watch(10, 1, "https://www.tiktok.com/@kadusa38 | Kèo TT | 100k")
     assert tt_item.platform == Platform.TIKTOK
     assert tt_item.uid == "7046049655025468417"
@@ -1674,7 +1602,6 @@ async def test_multi_platform_watch_ig_and_tiktok_uid_and_rename() -> None:
     assert "7046049655025468417" in tt_card
     assert "Tên TikTok:" in tt_card
 
-    # 3. Continuous scan: IG flips LIVE -> DIE, TikTok flips LIVE -> DIE then back LIVE with a NEW @username!
     notifier = _StubNotifier()
     scanner = WatcherScanService(repo=repo, checker=checker, lock=lock, notifier=notifier)
     checker.outcomes[(Platform.INSTAGRAM, "vuinguyen16003069")] = UidCheckResult(
@@ -1686,7 +1613,6 @@ async def test_multi_platform_watch_ig_and_tiktok_uid_and_rename() -> None:
     assert await scanner.scan_once() == 2
     assert len(notifier.notified_die) == 2
 
-    # Release locks to simulate next cycle after cooldown; TikTok comes back LIVE with renamed handle
     await lock.release_lock(f"notify:{tt_item.id}")
     await redis.delete(f"mpwatch:lock:notify:{tt_item.id}")
     checker.outcomes[(Platform.TIKTOK, "7046049655025468417")] = UidCheckResult(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import re
 from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 
@@ -8,8 +9,6 @@ from pydantic import BaseModel, Field
 
 from src.core.ports import Platform, canonical_target_key, platform_label, profile_url_for
 from src.modules.bulk.domain import extract_target
-
-# --- [Models] ---
 
 
 class WatchStatus(StrEnum):
@@ -79,9 +78,6 @@ class ParsedWatchInput(BaseModel):
     faq: str = ""
 
 
-# --- [Hàm tiện ích] ---
-
-
 def normalize_watch_fields(
     note: str,
     price: str,
@@ -134,6 +130,19 @@ def _spoiler(html_text: str, hidden: bool) -> str:
     return f"<tg-spoiler>{html_text}</tg-spoiler>" if hidden else html_text
 
 
+def _format_note_html(note: str, hidden: bool) -> str:
+    if hidden:
+        return f"<tg-spoiler>{html.escape(note)}</tg-spoiler>"
+    out: list[str] = []
+    last = 0
+    for match in re.finditer(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", note):
+        out.append(html.escape(note[last : match.start()]))
+        out.append(f"<code>{html.escape(match.group(0))}</code>")
+        last = match.end()
+    out.append(html.escape(note[last:]))
+    return "".join(out)
+
+
 def _format_identity_part(item: WatchItem) -> str:
     if item.platform == Platform.FACEBOOK:
         uid_val = (
@@ -163,11 +172,7 @@ def _format_list_note(note: str, max_len: int = 120) -> str:
     cleaned = " ".join(note.split())
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 1].rstrip() + "…"
-    # Word Joiner (\u2060) prevents Telegram from auto-linking emails/domains AND forbids mid-email line breaks
     return html.escape(cleaned).replace("@", "@\u2060").replace(".", ".\u2060")
-
-
-# --- [Hàm chính] ---
 
 
 def parse_add_line(raw: str) -> ParsedWatchInput:
@@ -207,7 +212,7 @@ def format_watch_card(item: WatchItem, title: str | None = None) -> str:
         header = f"<b>{html.escape(title)}</b> <i>(#{item.id})</i>"
 
     id_part = _format_identity_part(item)
-    note_val = _spoiler(html.escape(item.note), item.is_hidden)
+    note_val = _format_note_html(item.note, item.is_hidden)
     price_val = _spoiler(html.escape(_format_price(item.price)), item.is_hidden)
 
     if item.status == WatchStatus.LIVE:
@@ -325,7 +330,7 @@ def format_welcome_dashboard(stats: WatchStats) -> str:
         f"📊 {summary}\n\n"
         "✨ <b>Dùng nhanh:</b>\n"
         "• Chọn 1 - 4 nút ở dưới: <b>Lên kèo</b>, <b>Danh sách</b>, <b>Check nhanh</b>, <b>Thống kê</b>\n"
-        "• Hoặc dán thẳng <b>UID / link Facebook / nhiều dòng UID / file .txt</b>"
+        "• Hoặc dán thẳng <b>UID / link Facebook, Instagram, TikTok / nhiều dòng / file .txt</b>"
     )
 
 

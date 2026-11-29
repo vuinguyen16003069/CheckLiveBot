@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import logging
 import sys
 import time
@@ -34,9 +35,7 @@ logger = logging.getLogger(__name__)
 def install_uvloop_if_available() -> None:
     if sys.platform != "win32":
         with contextlib.suppress(ImportError):
-            import uvloop  # type: ignore[import-not-found]
-
-            uvloop.install()
+            importlib.import_module("uvloop").install()
 
 
 async def run_watcher_loop(

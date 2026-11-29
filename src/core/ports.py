@@ -7,8 +7,6 @@ from typing import Protocol
 
 from pydantic import BaseModel, Field
 
-# --- [Models & Enums] ---
-
 
 class Platform(StrEnum):
     FACEBOOK = "FB"
@@ -29,9 +27,6 @@ class UidCheckResult(BaseModel):
     detail: str | None = None
     username: str = ""
     platform_uid: str = ""
-
-
-# --- [Hàm tiện ích] ---
 
 
 def canonical_target_key(platform: Platform, identifier: str) -> str:
@@ -60,9 +55,6 @@ def profile_url_for(platform: Platform, identifier: str, username: str = "") -> 
             return f"https://www.tiktok.com/share/user/{identifier}"
         return f"https://www.tiktok.com/@{identifier.lstrip('@')}"
     return f"https://www.facebook.com/profile.php?id={identifier}"
-
-
-# --- [Hàm chính] ---
 
 
 class FacebookCheckerPort(Protocol):

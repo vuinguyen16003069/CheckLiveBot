@@ -61,7 +61,6 @@ class ThrottlingMiddleware(BaseMiddleware):
         if len(window) >= self._limit:
             return False
         window.append(now)
-        # Opportunistically prune idle users when map grows large
         if len(self._windows) > 2048:
             stale = [uid for uid, w in self._windows.items() if not w or w[-1] <= cutoff]
             for uid in stale:

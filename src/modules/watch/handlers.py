@@ -51,8 +51,6 @@ from src.modules.watch.ui import (
 
 logger = logging.getLogger(__name__)
 
-# --- [Hàm tiện ích] ---
-
 
 def _user_id(message: Message) -> int:
     return message.from_user.id if message.from_user else 0
@@ -310,9 +308,6 @@ async def _finalize_wizard(
         return
 
     await show(format_watch_card(item, title=title), build_watch_keyboard(item))
-
-
-# --- [Hàm chính] ---
 
 
 class TelegramWatchNotifier:

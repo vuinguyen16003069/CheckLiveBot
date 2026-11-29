@@ -18,10 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.core.config import Settings  # noqa: E402
-from src.core.redis import create_redis_client  # noqa: E402
-from src.modules.watch.domain import WatchItem, WatchStatus  # noqa: E402
-from src.modules.watch.service import WatchTtlPolicy  # noqa: E402
+from src.core.config import Settings
+from src.core.redis import create_redis_client
+from src.modules.watch.domain import WatchItem, WatchStatus
+from src.modules.watch.service import WatchTtlPolicy
 
 
 async def ainput(prompt: str = "") -> str:

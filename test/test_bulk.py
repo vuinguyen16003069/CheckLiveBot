@@ -128,14 +128,12 @@ def test_extract_uids_deduplicates_caps_and_formats() -> None:
     assert skipped == 3
     assert truncated == 0
 
-    # Embedded numeric token extraction ignores leading-zero tokens + respects max_uids cap
     mixed = "\n\n00000\n012345\nuser 100011111111111 note\n100022222222222\n100033333333333\n"
     capped, cap_skipped, cap_truncated = extract_uids_from_text(mixed, max_uids=2)
     assert capped == ["100011111111111", "100022222222222"]
     assert cap_skipped == 2
     assert cap_truncated == 1
 
-    # Progress bar boundary clamping
     assert render_progress_bar(0, 0, width=4) == "[░░░░] 0%"
     assert render_progress_bar(-5, 10, width=4) == "[░░░░] 0%"
     assert render_progress_bar(5, 10, width=10) == "[█████░░░░░] 50%"
@@ -152,7 +150,6 @@ def test_extract_uids_deduplicates_caps_and_formats() -> None:
     assert "DIE" in format_single_check("4", CheckOutcome.DIE)
     assert "LỖI" in format_single_check("4", CheckOutcome.ERROR)
 
-    # Combined result file sections
     fname_empty, empty_bytes = build_combined_result_file([], [], [], "empty")
     assert (fname_empty, empty_bytes) == ("result_empty.txt", b"")
 
@@ -233,7 +230,6 @@ async def test_bulk_check_service_runs_guards_and_closes_cleanly() -> None:
     assert svc.is_chat_busy(555) is True
     assert svc.is_chat_busy(666) is False
 
-    # Both same chat and different chat can run concurrent bulk jobs cleanly
     same_chat_notifier = _StubBulkNotifier()
     svc.start_bulk_text(
         chat_id=555,
@@ -260,7 +256,6 @@ async def test_bulk_check_service_runs_guards_and_closes_cleanly() -> None:
     assert notifier.results[0][1] == ["100003"]
     assert notifier.results[0][2] == ["100004"]
 
-    # Unexpected failure inside runner must still release chat busy guard & report error
     failing_notifier = _StubBulkNotifier()
     failing_svc = BulkCheckService(
         checker=_StubChecker({}, fail_uid="100001"),
@@ -276,7 +271,6 @@ async def test_bulk_check_service_runs_guards_and_closes_cleanly() -> None:
     assert failing_svc.is_chat_busy(999) is False
     assert any("gặp sự cố" in msg for msg in failing_notifier.progress_updates)
 
-    # cancel_bulk_job stops in-flight job cleanly and releases chat busy guard
     slow_svc = BulkCheckService(checker=_StubChecker({}, delay=5.0), concurrency=2)
     slow_job_id, _, _ = slow_svc.start_bulk_text(
         chat_id=888,
@@ -308,7 +302,6 @@ async def test_telegram_bulk_notifier_respects_retry_after_cooldown() -> None:
 
     await notifier.update_progress(10, 20, "progress 1")
     await notifier.update_progress(10, 20, "progress 2")
-    # Second call skipped during flood-wait cooldown
     assert bot.edit_message_text.await_count == 1
 
 
@@ -364,7 +357,6 @@ async def test_check_single_uid_profile_fetches_on_live_and_cancels_on_die() -> 
         "https://scontent.xx.fbcdn.net/zuck.jpg",
     )
 
-    # DIE must cancel in-flight profile fetch immediately instead of waiting 5s
     uid_die, out_die, name_die, avt_die = await asyncio.wait_for(
         svc.check_single_uid_profile("8"), timeout=1.0
     )
@@ -412,7 +404,6 @@ async def test_bulk_router_handlers_check_recheck_cancel_txt_and_smart_text() ->
     state.clear = AsyncMock()
     state.get_state = AsyncMock(return_value=None)
 
-    # 1. /check with no args shows instructions
     m_empty = _make_msg()
     await msg_handlers["cmd_check"](
         m_empty, CommandObject(prefix="/", command="check", args=""), state
@@ -420,7 +411,6 @@ async def test_bulk_router_handlers_check_recheck_cancel_txt_and_smart_text() ->
     state.clear.assert_awaited_once()
     assert "Kiểm tra nhanh" in m_empty.answer.call_args.args[0]
 
-    # 2. /check with LIVE UID uploads BufferedInputFile directly; if photo send fails, falls back to text
     m_live = _make_msg()
     await msg_handlers["cmd_check"](
         m_live, CommandObject(prefix="/", command="check", args="4"), state
@@ -436,14 +426,12 @@ async def test_bulk_router_handlers_check_recheck_cancel_txt_and_smart_text() ->
     )
     m_fallback.answer.assert_awaited_once()
 
-    # 3. /check with invalid UID replies error
     m_bad = _make_msg()
     await msg_handlers["cmd_check"](
         m_bad, CommandObject(prefix="/", command="check", args="abc"), state
     )
     assert "❌" in m_bad.answer.call_args.args[0]
 
-    # 4. cb_recheck_single updates media on photo message when LIVE and edits text on plain message
     q_photo = MagicMock()
     q_photo.message = _make_msg()
     q_photo.message.photo = [MagicMock()]
@@ -459,7 +447,6 @@ async def test_bulk_router_handlers_check_recheck_cancel_txt_and_smart_text() ->
     await cb_handlers["cb_recheck_single"](q_text, RecheckSingleCallback(uid="8"))
     q_text.message.edit_text.assert_awaited_once()
 
-    # 4b. cb_recheck_single upgrades text-only message to photo when UID becomes LIVE with avatar
     q_upgrade = MagicMock()
     q_upgrade.message = _make_msg()
     q_upgrade.message.delete = AsyncMock()
@@ -468,7 +455,6 @@ async def test_bulk_router_handlers_check_recheck_cancel_txt_and_smart_text() ->
     q_upgrade.message.answer_photo.assert_awaited_once()
     q_upgrade.message.delete.assert_awaited_once()
 
-    # 5. handle_smart_plain_text: ignores plain text, checks 1 UID, starts bulk on 2+ UIDs
     m_chat = _make_msg("hello group chat")
     await msg_handlers["handle_smart_plain_text"](m_chat, state)
     m_chat.answer.assert_not_awaited()
@@ -478,7 +464,6 @@ async def test_bulk_router_handlers_check_recheck_cancel_txt_and_smart_text() ->
     await msg_handlers["handle_smart_plain_text"](m_multi, state)
     assert svc.is_chat_busy(200) is True
 
-    # 6. cb_cancel_bulk cancels active job and handles already-finished job
     cancel_markup = m_multi.answer.call_args.kwargs["reply_markup"]
     active_job_id = CancelBulkCallback.unpack(
         cancel_markup.inline_keyboard[0][0].callback_data
@@ -498,7 +483,6 @@ async def test_bulk_router_handlers_check_recheck_cancel_txt_and_smart_text() ->
     await cb_handlers["cb_cancel_bulk"](q_cancel_again, CancelBulkCallback(job_id=active_job_id))
     q_cancel_again.message.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
 
-    # 7. handle_txt_document: ignores non-.txt, rejects >10MB, processes valid .txt (>64KB to_thread)
     m_doc_skip = _make_msg()
     m_doc_skip.document = MagicMock(file_name="photo.png", file_size=100)
     await msg_handlers["handle_txt_document"](m_doc_skip, m_doc_skip.bot, state)
@@ -539,7 +523,6 @@ async def test_bulk_edge_cases_cancel_all_errors_small_txt_and_smart_text() -> N
         create_bulk_router,
     )
 
-    # 1. cancel_bulk_job(chat_id, job_id=None) cancels all jobs for that chat
     slow_svc = BulkCheckService(checker=_StubChecker({}, delay=5.0), concurrency=2)
     assert slow_svc.cancel_bulk_job(700) is False
     slow_svc.start_bulk_text(
@@ -553,7 +536,6 @@ async def test_bulk_edge_cases_cancel_all_errors_small_txt_and_smart_text() -> N
     assert slow_svc.is_chat_busy(700) is False
     await slow_svc.close()
 
-    # 2. check_single_uid_profile cancels profile_task if check() raises unexpectedly
     cancelled_uids: list[str] = []
 
     class _BoomChecker(_StubChecker):
@@ -572,7 +554,6 @@ async def test_bulk_edge_cases_cancel_all_errors_small_txt_and_smart_text() -> N
         await boom_svc.check_single_uid_profile("4")
     assert cancelled_uids == ["4"]
 
-    # 3. TelegramBulkNotifier.update_progress swallows TelegramBadRequest and generic errors
     bot_err = AsyncMock(spec=Bot)
     bot_err.edit_message_text.side_effect = [
         TelegramBadRequest(
@@ -585,8 +566,6 @@ async def test_bulk_edge_cases_cancel_all_errors_small_txt_and_smart_text() -> N
     await notifier_err.update_progress(1, 2, "p2")
     assert bot_err.edit_message_text.await_count == 2
 
-    # 4. Router edge cases: non-Message callbacks, invalid UID recheck, photo fail on upgrade,
-    #    small .txt, bad .txt, document=None, single-line & 1-UID multi-line smart text, bot=None
     checker = _StubChecker({"4": CheckOutcome.LIVE, "8": CheckOutcome.DIE})
     svc = BulkCheckService(checker=checker, concurrency=4)
     router = create_bulk_router(svc)
@@ -612,19 +591,16 @@ async def test_bulk_edge_cases_cancel_all_errors_small_txt_and_smart_text() -> N
     state.clear = AsyncMock()
     state.get_state = AsyncMock(return_value="some_state")
 
-    # Non-Message callbacks just answer query
     q_none = MagicMock(message=None, answer=AsyncMock())
     await cb_handlers["cb_recheck_single"](q_none, RecheckSingleCallback(uid="4"))
     await cb_handlers["cb_cancel_bulk"](q_none, CancelBulkCallback(job_id="j1"))
     assert q_none.answer.await_count == 2
 
-    # Invalid UID in recheck shows alert
     q_bad_uid = MagicMock(message=_make_msg(), answer=AsyncMock())
     await cb_handlers["cb_recheck_single"](q_bad_uid, RecheckSingleCallback(uid="not-a-uid"))
     q_bad_uid.answer.assert_awaited_once()
     assert q_bad_uid.answer.call_args.kwargs.get("show_alert") is True
 
-    # Recheck upgrade falls back to edit_text when photo upload fails
     q_up_fail = MagicMock(message=_make_msg(), answer=AsyncMock())
     q_up_fail.message.answer_photo.side_effect = TelegramBadRequest(
         method=SendPhoto(chat_id=400, photo="u"), message="upload failed"
@@ -633,7 +609,6 @@ async def test_bulk_edge_cases_cancel_all_errors_small_txt_and_smart_text() -> N
     q_up_fail.message.edit_text.assert_awaited_once()
     q_up_fail.message.delete.assert_not_awaited()
 
-    # handle_txt_document: document=None, small valid .txt (<64KB) clearing state, and invalid .txt
     m_nodoc = _make_msg()
     await msg_handlers["handle_txt_document"](m_nodoc, m_nodoc.bot, state)
     m_nodoc.answer.assert_not_awaited()
@@ -662,7 +637,6 @@ async def test_bulk_edge_cases_cancel_all_errors_small_txt_and_smart_text() -> N
     await msg_handlers["handle_txt_document"](m_bad_txt, m_bad_txt.bot, state)
     assert "❌" in m_bad_txt.answer.call_args.args[0]
 
-    # handle_smart_plain_text: empty, single UID, multi-line invalid, multi-line 1 unique UID
     m_blank = _make_msg("   ")
     await msg_handlers["handle_smart_plain_text"](m_blank, state)
     m_blank.answer.assert_not_awaited()
@@ -679,14 +653,12 @@ async def test_bulk_edge_cases_cancel_all_errors_small_txt_and_smart_text() -> N
     await msg_handlers["handle_smart_plain_text"](m_dedup_one, state)
     m_dedup_one.answer_photo.assert_awaited_once()
 
-    # Avatar bytes returning None falls back to plain text
     checker.fetch_avatar_bytes = AsyncMock(return_value=None)
     m_no_bytes = _make_msg("4")
     await msg_handlers["handle_smart_plain_text"](m_no_bytes, state)
     m_no_bytes.answer_photo.assert_not_awaited()
     m_no_bytes.answer.assert_awaited_once()
 
-    # Pasting a Facebook username/vanity URL resolves UID and checks immediately
     from src.modules.bulk.domain import extract_fb_url
 
     assert extract_fb_url("https://www.facebook.com/vuinguyen.2026") == (
@@ -699,12 +671,10 @@ async def test_bulk_edge_cases_cancel_all_errors_small_txt_and_smart_text() -> N
     await msg_handlers["handle_smart_plain_text"](m_vanity, state)
     m_vanity.answer.assert_awaited_once()
 
-    # Unresolvable Facebook share/vanity link gives clear DIE/private guidance
     m_dead_share = _make_msg("https://www.facebook.com/share/1FDDT4Su9K/?mibextid=wwXIfr")
     await msg_handlers["handle_smart_plain_text"](m_dead_share, state)
     assert "tài khoản có thể đã DIE" in m_dead_share.answer.call_args.args[0]
 
-    # cb_recheck_single on a LIVE photo message that turns DIE replaces it with plain text
     q_to_die = MagicMock()
     q_to_die.message = _make_msg()
     q_to_die.message.photo = [MagicMock()]
@@ -781,7 +751,6 @@ async def test_bulk_hardening_busy_guard_truncation_and_group_auth() -> None:
     await msg_handlers["handle_smart_plain_text"](m_group, state)
     assert svc.is_chat_busy(-100999) is True
 
-    # Second bulk request in same busy chat is rejected
     m_busy = MagicMock(spec=Message)
     m_busy.chat = MagicMock(id=-100999, type="group")
     m_busy.from_user = MagicMock(id=10)
@@ -793,7 +762,6 @@ async def test_bulk_hardening_busy_guard_truncation_and_group_auth() -> None:
 
     active_job_id = next(iter(svc._jobs))  # type: ignore[reportPrivateUsage]
 
-    # Non-owner non-admin in group cannot cancel
     q_stranger = MagicMock()
     q_stranger.from_user = MagicMock(id=99)
     q_stranger.message = MagicMock(spec=Message)
@@ -805,7 +773,6 @@ async def test_bulk_hardening_busy_guard_truncation_and_group_auth() -> None:
     assert q_stranger.answer.call_args.kwargs.get("show_alert") is True
     assert svc.is_chat_busy(-100999) is True
 
-    # Group admin can cancel
     q_admin = MagicMock()
     q_admin.from_user = MagicMock(id=88)
     q_admin.message = MagicMock(spec=Message)
@@ -825,11 +792,10 @@ async def test_bulk_hardening_busy_guard_truncation_and_group_auth() -> None:
 async def test_strict_bulk_worker_crash_isolation_cancellation_and_adversarial_parsing() -> None:
     from src.modules.bulk.domain import extract_fb_url, extract_uids_from_text
 
-    # 1. Adversarial UID & URL extraction: BOM, CRLF, leading zeros, 21-digit, non-profile paths
     raw = "\ufeff012345\r\n123456789012345678901\r\nuser: 100001234567890 (note)\r\n4\r\n4\r\n"
     uids, skipped, truncated = extract_uids_from_text(raw, max_uids=10)
     assert uids == ["100001234567890", "4"]
-    assert skipped == 3  # 012345, 21-digit, duplicate "4"
+    assert skipped == 3
     assert truncated == 0
 
     uids_cap, _, trunc_cap = extract_uids_from_text("10001\n10002\n10003\n10004\n", max_uids=2)
@@ -846,7 +812,6 @@ async def test_strict_bulk_worker_crash_isolation_cancellation_and_adversarial_p
     ):
         assert extract_fb_url(bad_url) is None
 
-    # 2. Worker exception inside start_bulk_uids cancels sibling workers, notifies user, releases busy lock
     sibling_cancelled = asyncio.Event()
 
     class _CrashingChecker:
@@ -893,7 +858,6 @@ async def test_strict_bulk_worker_crash_isolation_cancellation_and_adversarial_p
     assert total == 2
     assert svc.is_chat_busy(900) is True
     await asyncio.wait_for(sibling_cancelled.wait(), timeout=2.0)
-    # Wait for background runner cleanup
     for _ in range(50):
         if not svc.is_chat_busy(900):
             break
@@ -913,7 +877,7 @@ async def test_multi_platform_extract_target_and_mixed_bulk() -> None:
         "vuinguyen16003069",
     )
     assert extract_target("ig:VuiNguyen16003069") == (Platform.INSTAGRAM, "vuinguyen16003069")
-    assert extract_target("ig:55481814376") is None  # IG numeric UID only is explicitly rejected
+    assert extract_target("ig:55481814376") is None
     assert extract_target("https://www.tiktok.com/@kadusa38") == (Platform.TIKTOK, "kadusa38")
     assert extract_target("https://www.tiktok.com/share/user/7046049655025468417") == (
         Platform.TIKTOK,
@@ -924,7 +888,7 @@ async def test_multi_platform_extract_target_and_mixed_bulk() -> None:
     mixed_text = (
         "10001\n"
         "https://www.instagram.com/vuinguyen16003069/\n"
-        "ig:vuinguyen16003069\n"  # duplicate IG
+        "ig:vuinguyen16003069\n"
         "https://www.tiktok.com/@kadusa38\n"
         "tt:7046049655025468417\n"
     )
@@ -937,7 +901,6 @@ async def test_multi_platform_extract_target_and_mixed_bulk() -> None:
     ]
     assert (skipped, truncated) == (1, 0)
 
-    # Mixed bulk execution routes each item with its detected platform
     seen_calls: list[tuple[Platform, str]] = []
 
     class _MultiChecker(_StubChecker):

@@ -8,8 +8,6 @@ from pydantic import BaseModel
 
 from src.core.ports import CheckOutcome, Platform, canonical_target_key, platform_label
 
-# --- [Models & Constants] ---
-
 
 class BulkSummary(BaseModel):
     job_id: str
@@ -82,8 +80,6 @@ _IG_RESERVED = {
     "static",
     "ad_tools",
 }
-
-# --- [Hàm tiện ích] ---
 
 
 def extract_fb_url(raw: str) -> str | None:
@@ -200,9 +196,6 @@ def render_progress_bar(done: int, total: int, width: int = 12) -> str:
     filled = round(ratio * width)
     percent = int(ratio * 100)
     return f"[{'█' * filled}{'░' * (width - filled)}] {percent}%"
-
-
-# --- [Hàm chính] ---
 
 
 def format_bulk_progress(

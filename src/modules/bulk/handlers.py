@@ -36,8 +36,6 @@ from src.modules.watch.ui import ListLookupStates, QuickWatchCallback
 
 logger = logging.getLogger(__name__)
 
-# --- [Hàm tiện ích] ---
-
 
 class RecheckSingleCallback(CallbackData, prefix="rc"):
     uid: str
@@ -178,9 +176,6 @@ async def _start_bulk_prepared(
         owner_user_id=message.from_user.id if message.from_user else 0,
         truncated=truncated,
     )
-
-
-# --- [Hàm chính] ---
 
 
 class TelegramBulkNotifier:

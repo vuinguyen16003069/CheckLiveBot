@@ -10,8 +10,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-# --- [Hàm tiện ích] ---
-
 
 def _load_env_file(path: Path = Path(".env")) -> dict[str, str]:
     if not path.is_file():
@@ -52,9 +50,6 @@ class _ConsoleFormatter(logging.Formatter):
         if record.exc_info:
             return f"{base}\n{self.formatException(record.exc_info)}"
         return base
-
-
-# --- [Hàm chính] ---
 
 
 class Settings(BaseModel):

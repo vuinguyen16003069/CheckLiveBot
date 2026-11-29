@@ -28,8 +28,6 @@ from src.modules.watch.domain import (
 
 logger = logging.getLogger(__name__)
 
-# --- [Hàm tiện ích] ---
-
 
 def _ensure_utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
@@ -44,7 +42,7 @@ class WatchTtlPolicy:
     done_days: int = 30
     cancelled_days: int = 14
     pref_days: int = 365
-    seq_days: int = 0  # 0 = permanent (no TTL)
+    seq_days: int = 0
 
     def __post_init__(self) -> None:
         for field_name in ("die_days", "live_days", "done_days", "cancelled_days", "pref_days"):
@@ -125,9 +123,6 @@ class DuplicateWatchError(ValueError):
 class WatchNotifierPort(Protocol):
     async def notify_live(self, item: WatchItem) -> None: ...
     async def notify_die(self, item: WatchItem) -> None: ...
-
-
-# --- [Hàm chính] ---
 
 
 class RedisWatchRepository:
@@ -559,7 +554,6 @@ class WatchService:
                 return await self._repo.count_active_watches(chat_id)
             return 0
 
-        # For FB, run profile head stream concurrently; for IG/TT, check() already populates profile cache
         profile_task = (
             asyncio.create_task(self._checker.fetch_profile_info(parsed.uid, platform=platform))
             if platform == Platform.FACEBOOK
@@ -816,7 +810,6 @@ class WatcherScanService:
         if not items:
             return 0
 
-        # Deduplicate by (platform, uid) so multiple chats watching the same account only trigger 1 check
         grouped: dict[tuple[Platform, str], list[WatchItem]] = {}
         for item in items:
             grouped.setdefault((item.platform, item.uid), []).append(item)
@@ -838,10 +831,8 @@ class WatcherScanService:
                 )
                 changed_items = [it for it in uid_items if it.status != expected_status]
                 if not changed_items:
-                    # Skip redundant Redis writes when status has not changed
                     return 0
 
-                # Layer-2 double verification outside semaphore so verify_delay never blocks scans
                 verified = await self._checker.verify_live(uid, platform=platform)
                 if verified.outcome != res.outcome:
                     logger.info(

@@ -216,7 +216,7 @@ def build_watch_keyboard(
         rows.append([_btn("🔄 Tiếp tục theo dõi", "continue"), _btn("✏️ Sửa", "edit")])
         rows.append([_btn("❌ Hủy kèo", "cancel"), _btn("🗑 Xóa", "delete")])
         footer = []
-    else:  # CANCELLED
+    else:
         rows.append([_btn("🔄 Tiếp tục theo dõi", "continue"), _btn("✏️ Sửa", "edit")])
         footer = [_btn("🗑 Xóa", "delete")]
 

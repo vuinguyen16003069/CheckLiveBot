@@ -196,10 +196,8 @@ async def test_checker_live_die_404_and_retry_with_proxy_rotation() -> None:
     assert session.calls[0][1]["proxy"] == "http://p1:8080"
     assert session.calls[1][1]["proxy"] == "http://p2:8080"
     assert session.calls[2][1]["proxy"] == "http://p1:8080"
-    # Injected session must NOT be closed by context manager
     assert session.closed is False
 
-    # HTTP 404 with non-JSON body returns DIE immediately without retrying
     session_404 = _FakeSession([_resp(404, ValueError("not json"))])
     checker_404 = CurlCffiFacebookChecker(
         timeout_seconds=2,
@@ -250,16 +248,13 @@ async def test_redis_lock_and_throttling_middleware(monkeypatch: pytest.MonkeyPa
     await lock.release_lock("notify:1")
     assert await lock.acquire_lock("notify:1", 60) is True
 
-    # Token-safe release_lock must NOT delete a lock overwritten by another owner
     await redis.set("test:lock:notify:1", "other-owner-token", ex=60)
     await lock.release_lock("notify:1")
     assert await redis.get("test:lock:notify:1") == "other-owner-token"
 
-    # Unlimited mode (limit=0)
     unlimited = ThrottlingMiddleware(limit_per_minute=0)
     assert all(unlimited.check_rate_limit(1) for _ in range(50))
 
-    # Sliding window expiry
     now_ref = [1000.0]
     monkeypatch.setattr("src.core.middleware.time.monotonic", lambda: now_ref[0])
     throttle = ThrottlingMiddleware(limit_per_minute=2)
@@ -271,7 +266,6 @@ async def test_redis_lock_and_throttling_middleware(monkeypatch: pytest.MonkeyPa
     assert throttle.check_rate_limit(99) is True
     assert throttle.retry_after_seconds(99) == 0
 
-    # Middleware __call__ blocks Message & CallbackQuery when rate-limited
     handler = AsyncMock(return_value="ok")
     real_msg = AsyncMock(spec=Message)
     real_msg.from_user = SimpleNamespace(id=501)
@@ -305,7 +299,6 @@ async def test_run_watcher_loop_recovers_from_errors_and_stops() -> None:
             stop_event.set()
             return 1
 
-    # interval_seconds=3 is minimum; override wait_for timeout via immediate stop on 2nd call
     task = asyncio.create_task(run_watcher_loop(_FlakyScanner(), 3, stop_event))  # type: ignore[arg-type]
     await asyncio.wait_for(task, timeout=6.0)
     assert calls == 2
@@ -313,7 +306,6 @@ async def test_run_watcher_loop_recovers_from_errors_and_stops() -> None:
 
 @pytest.mark.asyncio
 async def test_proxy_pool_cooldown_and_singleflight_and_transient_retry() -> None:
-    # Health-aware ProxyPool skips failing proxy and recovers on success
     pool = ProxyPool(["http://p1:8080", "http://p2:8080"], base_cooldown_seconds=30.0)
     assert pool.next_proxy() == "http://p1:8080"
     pool.report_failure("http://p1:8080")
@@ -322,7 +314,6 @@ async def test_proxy_pool_cooldown_and_singleflight_and_transient_retry() -> Non
     pool.report_success("http://p1:8080")
     assert pool.next_proxy() == "http://p1:8080"
 
-    # Graph transient error (code 4) retries with next proxy instead of false DIE
     transient_session = _FakeSession(
         [
             _resp(400, {"error": {"code": 4, "message": "Rate limit"}}),
@@ -340,7 +331,6 @@ async def test_proxy_pool_cooldown_and_singleflight_and_transient_retry() -> Non
     assert len(transient_session.calls) == 2
     assert transient_session.calls[0][1]["timeout"] == (2.0, 4.0)
 
-    # Singleflight coalesces concurrent check() calls into 1 HTTP request; verify_live stays independent
     class _SlowSession:
         def __init__(self) -> None:
             self.calls = 0
@@ -417,11 +407,9 @@ async def test_fetch_profile_info_uses_singleflight_and_always_fetches_latest() 
 
     sess = _ProfileSession()
     checker = CurlCffiFacebookChecker(session=sess)  # type: ignore[arg-type]
-    # 4 concurrent calls coalesce into 1 HTTP request via singleflight
     batch = await asyncio.gather(*(checker.fetch_profile_info("4") for _ in range(4)))
     assert all(r == ("Mark Zuckerberg", "https://scontent.xx.fbcdn.net/a1.jpg") for r in batch)
     assert sess.calls == 1
-    # Subsequent call always fetches fresh from Facebook (no stale cache)
     again = await checker.fetch_profile_info("4")
     assert again == ("Mark Updated", "https://scontent.xx.fbcdn.net/a2.jpg")
     assert sess.calls == 2
@@ -430,7 +418,6 @@ async def test_fetch_profile_info_uses_singleflight_and_always_fetches_latest() 
 
 @pytest.mark.asyncio
 async def test_fetch_profile_single_request_no_negative_cache_and_avatar_bytes() -> None:
-    # 1. Sends 1 request to www.facebook.com with WhatsApp crawler UA; HTTP>=400/login wall is NOT cached
     sess = _FakeSession(
         [
             SimpleNamespace(status_code=403, text=""),
@@ -459,7 +446,6 @@ async def test_fetch_profile_single_request_no_negative_cache_and_avatar_bytes()
     assert all("www.facebook.com" in url for url, _ in sess.calls)
     assert sess.calls[0][1]["headers"]["User-Agent"].startswith("WhatsApp/")
 
-    # 2. fetch_avatar_bytes validates status, content-type, non-HTML payload, and non-empty bytes
     avt_sess = _FakeSession(
         [
             SimpleNamespace(
@@ -514,7 +500,6 @@ def test_config_env_file_parsing_overrides_and_formatters(
     assert parsed["REDIS_URL"] == "redis://custom:6379/1"
     assert parsed["CONCURRENCY"] == "42"
 
-    # Explicit overrides take priority over os.environ and .env (including lowercase field name)
     monkeypatch.setenv("CONCURRENCY", "77")
     s_env = Settings(BOT_TOKEN="t", REDIS_URL="redis://localhost:6379/0")
     assert s_env.concurrency == 77
@@ -527,7 +512,6 @@ def test_config_env_file_parsing_overrides_and_formatters(
     with pytest.raises(ValidationError):
         Settings.model_validate({"BOT_TOKEN": "t", "POLL_INTERVAL_SECONDS": 1})
 
-    # Formatters with and without exception info
     json_fmt = _JsonFormatter()
     console_fmt = _ConsoleFormatter()
     rec = logging.LogRecord("test.logger", logging.INFO, __file__, 1, "hello %s", ("world",), None)
@@ -552,14 +536,12 @@ async def test_middleware_pruning_and_anonymous_event(monkeypatch: pytest.Monkey
     monkeypatch.setattr("src.core.middleware.time.monotonic", lambda: now_ref[0])
     mw = ThrottlingMiddleware(limit_per_minute=2)
 
-    # Fill > 2048 stale users to trigger opportunistic pruning
     for uid in range(2050):
         assert mw.check_rate_limit(uid) is True
     now_ref[0] += 120.0
     assert mw.check_rate_limit(99999) is True
     assert mw.retry_after_seconds(99999) == 0
 
-    # Event with from_user=None bypasses throttling
     handler = AsyncMock(return_value="passed")
     anon_msg = AsyncMock(spec=Message)
     anon_msg.from_user = None
@@ -569,7 +551,6 @@ async def test_middleware_pruning_and_anonymous_event(monkeypatch: pytest.Monkey
 
 @pytest.mark.asyncio
 async def test_checker_stream_head_adaptive_429_redirects_and_profile_edge_cases() -> None:
-    # 1. parse_public_profile_html: reversed attr order, <title> fallback, invalid names/images
     html_reversed = (
         '<html><head><meta content="Nguyễn &amp; Bạn" property="og:title" />'
         '<meta content="https://scontent.xx.fbcdn.net/img.jpg" property="og:image" />'
@@ -590,7 +571,6 @@ async def test_checker_stream_head_adaptive_429_redirects_and_profile_edge_cases
     assert parse_public_profile_html("<title>Log in to Facebook</title>") == (None, None)
     assert parse_public_profile_html("") == (None, None)
 
-    # 2. Streaming aiter_content stops early at </head> and always calls aclose()
     class _StreamResponse:
         def __init__(self, chunks: list[bytes]) -> None:
             self._chunks = chunks
@@ -621,7 +601,6 @@ async def test_checker_stream_head_adaptive_429_redirects_and_profile_edge_cases
     assert stream_resp.yielded == 2
     assert stream_resp.closed is True
 
-    # 3. Profile fetch error returns (None, None) without raising
     err_session = _FakeSession([RuntimeError("profile network down")])
     checker_err = CurlCffiFacebookChecker(
         proxies=["http://p1:8080"],
@@ -629,7 +608,6 @@ async def test_checker_stream_head_adaptive_429_redirects_and_profile_edge_cases
     )
     assert await checker_err.fetch_profile_info("10002") == (None, None)
 
-    # 4. HTTP 302 redirect is treated as retryable; 429 triggers adaptive rate-limit backoff
     redirect_and_429 = _FakeSession(
         [
             _resp(302, ValueError("redirect html")),
@@ -647,7 +625,6 @@ async def test_checker_stream_head_adaptive_429_redirects_and_profile_edge_cases
     assert res_rl.outcome == CheckOutcome.LIVE
     assert len(redirect_and_429.calls) == 5
 
-    # 5. ProxyPool all-cooldown fallback picks earliest-ready proxy and handles None reports
     pool = ProxyPool(["http://p1:8080", "http://p2:8080"], base_cooldown_seconds=30.0)
     assert pool.has_healthy_proxy() is True
     pool.report_failure(None)
@@ -738,7 +715,6 @@ async def test_runtime_run_bot_full_lifecycle_and_clean_shutdown(
 
 @pytest.mark.asyncio
 async def test_checker_inflight_cancel_avatar_limits_and_head_early_stop() -> None:
-    # 1. _read_head stops early on og:title + og:image before </head> and caps at 256 KB
     class _ChunkResp:
         def __init__(self, chunks: list[bytes]) -> None:
             self._chunks = chunks
@@ -765,7 +741,6 @@ async def test_checker_inflight_cancel_avatar_limits_and_head_early_stop() -> No
     assert huge_resp.yielded == 3
     assert len(huge_body) == 300000
 
-    # 3. fetch_avatar_bytes rejects oversized (>5MB), empty, exceptions, and forwards proxy
     avt_sess = _FakeSession(
         [
             SimpleNamespace(
@@ -791,7 +766,6 @@ async def test_checker_inflight_cancel_avatar_limits_and_head_early_stop() -> No
     )
     assert avt_sess.calls[0][1]["proxy"] == "http://p1:8080"
 
-    # 4. parse_graph_picture_payload non-dict error & _extract_name Vietnamese/English title suffixes
     assert parse_graph_picture_payload({"error": "plain string error"}, 200) == (
         CheckOutcome.DIE,
         "graph_error",
@@ -804,13 +778,11 @@ async def test_checker_inflight_cancel_avatar_limits_and_head_early_stop() -> No
         "John Smith",
         None,
     )
-    # Apostrophe inside double-quoted og:title must not be truncated
     assert parse_public_profile_html('<meta property="og:title" content="Conan O\'Brien" />') == (
         "Conan O'Brien",
         None,
     )
 
-    # _read_head must NOT stop early on og:image:alt before actual og:image arrives
     alt_first_resp = _ChunkResp(
         [
             b'<meta property="og:title" content="Mark" />'
@@ -826,7 +798,6 @@ async def test_checker_inflight_cancel_avatar_limits_and_head_early_stop() -> No
         "https://scontent.xx.fbcdn.net/real.jpg",
     )
 
-    # 4. resolve_uid_from_url parses fb://profile/<uid> and redirect URLs, and pre-caches profile info
     resolve_sess = _FakeSession(
         [
             SimpleNamespace(
@@ -855,7 +826,6 @@ async def test_checker_inflight_cancel_avatar_limits_and_head_early_stop() -> No
     assert await checker_res.resolve_uid_from_url("https://www.facebook.com/missing") is None
     assert len(resolve_sess.calls) == 3
 
-    # 5. close() cancels in-flight check & profile tasks cleanly
     started = asyncio.Event()
 
     class _HangingSession:
@@ -885,11 +855,9 @@ async def test_core_hardening_group_throttle_ssrf_and_proxy_redaction() -> None:
         _redact_proxy_auth,  # type: ignore[reportPrivateUsage]
     )
 
-    # 1. Invalid LOG_LEVEL fails fast
     with pytest.raises(ValidationError):
         Settings(bot_token="t", log_level="TRACE")
 
-    # 2. SSRF allowlist & proxy credential redaction
     assert _is_allowed_fb_url("https://www.facebook.com/zuck") is True
     assert _is_allowed_fb_url("https://fb.watch/abc") is True
     assert _is_allowed_fb_url("http://127.0.0.1:8080/admin") is False
@@ -904,7 +872,6 @@ async def test_core_hardening_group_throttle_ssrf_and_proxy_redaction() -> None:
     assert await checker.resolve_uid_from_url("http://169.254.169.254/latest") is None
     assert len(sess.calls) == 0
 
-    # 3. ThrottlingMiddleware skips normal group chatter, throttles commands in group
     mw = ThrottlingMiddleware(limit_per_minute=1)
     handler = AsyncMock(return_value="ok")
     group_chat = SimpleNamespace(id=-1001, type="group")
@@ -930,7 +897,6 @@ async def test_core_hardening_group_throttle_ssrf_and_proxy_redaction() -> None:
     assert handler.await_count == 3
     cmd_msg.answer.assert_awaited_once()
 
-    # 4. resolve_uid_from_url streams past </head> to extract userID in body when needed
     class _BodyUidResp:
         status_code = 200
         url = "https://www.facebook.com/vanity.user"
@@ -985,7 +951,6 @@ async def test_strict_telegram_auth_middleware_and_redis_lock_edge_cases() -> No
 
     from src.core.telegram import is_actor_authorized
 
-    # 1. is_actor_authorized fails closed on missing bot, invalid actor, non-admin, and TelegramAPIError
     group_chat = SimpleNamespace(id=-10055, type="supergroup")
     private_chat = SimpleNamespace(id=55, type="private")
     assert await is_actor_authorized(None, private_chat, 99, 10) is True  # type: ignore[arg-type]
@@ -1007,7 +972,6 @@ async def test_strict_telegram_auth_middleware_and_redis_lock_edge_cases() -> No
     )
     assert await is_actor_authorized(bot_err, group_chat, 99, 10) is False  # type: ignore[arg-type]
 
-    # 2. ThrottlingMiddleware group filters: .txt doc, reply-to-bot, empty media, and FB hint
     mw = ThrottlingMiddleware(limit_per_minute=1)
     handler = AsyncMock(return_value="ok")
 
@@ -1031,24 +995,20 @@ async def test_strict_telegram_auth_middleware_and_redis_lock_edge_cases() -> No
         m.answer = AsyncMock()
         return m
 
-    # Empty/media-only group message bypasses throttle
     m_empty = _group_msg(user_id=101, text=None)
     assert await mw(handler, m_empty, {}) == "ok"
     assert await mw(handler, m_empty, {}) == "ok"
 
-    # .txt document in group IS throttled
     m_txt = _group_msg(user_id=102, file_name="UIDS.TXT")
     assert await mw(handler, m_txt, {}) == "ok"
     assert await mw(handler, m_txt, {}) is None
     m_txt.answer.assert_awaited_once()
 
-    # Reply to bot in group IS throttled
     m_reply = _group_msg(user_id=103, text="normal reply", reply_is_bot=True)
     assert await mw(handler, m_reply, {}) == "ok"
     assert await mw(handler, m_reply, {}) is None
     m_reply.answer.assert_awaited_once()
 
-    # 3. RedisLock release_lock on unheld key is a safe no-op & concurrent acquire allows only 1 winner
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     lock_a = RedisLock(redis, prefix="strict")
     lock_b = RedisLock(redis, prefix="strict")
@@ -1064,7 +1024,6 @@ async def test_strict_telegram_auth_middleware_and_redis_lock_edge_cases() -> No
 
 @pytest.mark.asyncio
 async def test_strict_checker_resolve_uid_streaming_errors_and_proxy_redaction() -> None:
-    # 1. Streaming response exceeding max_bytes without UID returns None and closes response
     class _BigNoUidResp:
         status_code = 200
         url = "https://www.facebook.com/no.uid.here"
@@ -1080,7 +1039,6 @@ async def test_strict_checker_resolve_uid_streaming_errors_and_proxy_redaction()
             self.closed = True
 
     big_resp = _BigNoUidResp()
-    # 2. Exception containing proxy credentials is handled cleanly and fails proxy
     sess = _FakeSession(
         [
             big_resp,
@@ -1096,7 +1054,6 @@ async def test_strict_checker_resolve_uid_streaming_errors_and_proxy_redaction()
     assert await checker.resolve_uid_from_url("https://www.facebook.com/boom") is None
     assert checker._proxy_pool.has_healthy_proxy() is False  # type: ignore[reportPrivateUsage]
 
-    # 3. _check_direct returns ERROR on unexpected non-retryable exception
     checker._fetch_graph_once = AsyncMock(side_effect=ValueError("unexpected parse bug"))  # type: ignore[method-assign]
     res = await checker.check("100099")
     assert res.outcome == CheckOutcome.ERROR
@@ -1109,7 +1066,6 @@ async def test_multi_platform_parsers_and_group_middleware() -> None:
     from src.core.ports import Platform
     from src.core.redis import create_redis_client
 
-    # 1. Instagram HTML check: LIVE + profile_id + profile cache, DIE, login wall -> ERROR, 429 -> ERROR
     ig_live_html = (
         '<meta property="og:title" content="Vui Nguyễn Quang (@vuinguyen16003069) • Instagram photos and videos">'
         '<meta property="og:image" content="https://scontent.cdninstagram.com/avatar.jpg">'
@@ -1152,7 +1108,6 @@ async def test_multi_platform_parsers_and_group_middleware() -> None:
     assert (await ig_checker.check("u", platform=Platform.INSTAGRAM)).outcome == CheckOutcome.ERROR
     await ig_checker.close()
 
-    # 2. TikTok /share/user/{uid} redirect path (48 B) & WhatsApp-UA HTML path (~6 KB)
     tt_live_html = (
         '<meta property="og:title" content="kẻ đánh cắp kí ức on TikTok">'
         '<meta property="og:image" content="https://p16-sign.tiktokcdn.com/avt.jpg">'
@@ -1202,7 +1157,6 @@ async def test_multi_platform_parsers_and_group_middleware() -> None:
     ).outcome == CheckOutcome.ERROR
     await tt_checker.close()
 
-    # 4. Group middleware recognizes IG & TikTok links and prefixes
     for sample in (
         "https://www.instagram.com/vuinguyen16003069/",
         "https://www.tiktok.com/@kadusa38",
@@ -1216,7 +1170,6 @@ async def test_multi_platform_parsers_and_group_middleware() -> None:
         msg.text = sample
         assert _is_group_bot_interaction(msg) is True
 
-    # 5. Redis TLS verification defaults to required for rediss://
     client_default = create_redis_client("rediss://user:pass@host:6379/0")
     assert client_default.connection_pool.connection_kwargs.get("ssl_cert_reqs") == "required"
     client_noverify = create_redis_client("rediss://user:pass@host:6379/0", ssl_verify=False)
@@ -1232,7 +1185,6 @@ async def test_redis_lock_task_scoped_token_prevents_cross_task_release() -> Non
         assert await lock.acquire_lock("k1", ttl_seconds=10) is True
         ready.set()
         await proceed.wait()
-        # Even after Task B replaced the key, Task A's release must NOT delete Task B's lock
         await lock.release_lock("k1")
 
     ready = asyncio.Event()
@@ -1240,7 +1192,6 @@ async def test_redis_lock_task_scoped_token_prevents_cross_task_release() -> Non
     ta = asyncio.create_task(task_a(ready, proceed))
     await ready.wait()
 
-    # Simulate TTL expiry and Task B acquiring the same key
     await redis.delete("locktest:lock:k1")
     assert await lock.acquire_lock("k1", ttl_seconds=10) is True
     token_b = await redis.get("locktest:lock:k1")
@@ -1248,8 +1199,252 @@ async def test_redis_lock_task_scoped_token_prevents_cross_task_release() -> Non
 
     proceed.set()
     await ta
-    # Task B's lock must still be intact
     assert await redis.get("locktest:lock:k1") == token_b
     await lock.release_lock("k1")
     assert await redis.get("locktest:lock:k1") is None
     await redis.aclose()
+
+
+def test_ports_profile_url_and_canonical_key_matrix() -> None:
+    from src.core.ports import Platform, canonical_target_key, platform_label, profile_url_for
+
+    assert canonical_target_key(Platform.FACEBOOK, " 10001 ") == "10001"
+    assert canonical_target_key(Platform.INSTAGRAM, " User.Name ") == "ig:user.name"
+    assert canonical_target_key(Platform.TIKTOK, " 7046049655025468417 ") == "tt:7046049655025468417"
+
+    assert platform_label(Platform.FACEBOOK) == "Facebook"
+    assert platform_label(Platform.INSTAGRAM) == "Instagram"
+    assert platform_label(Platform.TIKTOK) == "TikTok"
+
+    assert profile_url_for(Platform.FACEBOOK, "4") == "https://www.facebook.com/profile.php?id=4"
+    assert (
+        profile_url_for(Platform.INSTAGRAM, "@Alice") == "https://www.instagram.com/Alice/"
+    )
+    assert (
+        profile_url_for(Platform.INSTAGRAM, "123", "@real_alice")
+        == "https://www.instagram.com/real_alice/"
+    )
+    assert (
+        profile_url_for(Platform.TIKTOK, "7046049655025468417", "@kadusa38")
+        == "https://www.tiktok.com/@kadusa38"
+    )
+    assert (
+        profile_url_for(Platform.TIKTOK, "7046049655025468417")
+        == "https://www.tiktok.com/share/user/7046049655025468417"
+    )
+    assert (
+        profile_url_for(Platform.TIKTOK, "@kadusa38") == "https://www.tiktok.com/@kadusa38"
+    )
+
+
+@pytest.mark.asyncio
+async def test_instagram_check_and_profile_edge_matrix() -> None:
+    from src.core.ports import Platform
+
+    class _IGResp:
+        def __init__(self, status_code: int, text: str = "", url: str = "") -> None:
+            self.status_code = status_code
+            self.text = text
+            self.url = url
+
+    fallback_html = (
+        '<meta property="og:title" content="Instagram (@fallback_user)">'
+        '<meta property="og:image" content="ftp://invalid-scheme/pic.jpg">'
+        "<script>profilePage_99887766</script>"
+    )
+    login_title_html = '<meta property="og:title" content="Login • Instagram">'
+    sess = _FakeSession(
+        [
+            _IGResp(404, "", "https://www.instagram.com/missing/"),
+            _IGResp(401, "", "https://www.instagram.com/unauth/"),
+            _IGResp(503, "", "https://www.instagram.com/down/"),
+            _IGResp(200, login_title_html, "https://www.instagram.com/walled/"),
+            _IGResp(200, fallback_html, "https://www.instagram.com/fallback_user/"),
+            RuntimeError("proxy http://alice:secret@1.2.3.4:8080 reset"),
+            _IGResp(
+                200,
+                '<meta property="og:title" content="Profile Name (@puser)">'
+                '<meta property="og:image" content="https://cdn.ig/a.jpg">',
+                "https://www.instagram.com/puser/",
+            ),
+        ]
+    )
+    checker = CurlCffiFacebookChecker(
+        session=sess,  # type: ignore[arg-type]
+        proxies=["http://alice:secret@1.2.3.4:8080"],
+        cache_ttl_seconds=0.0,
+    )
+
+    r_404 = await checker.check("missing", platform=Platform.INSTAGRAM)
+    assert (r_404.outcome, r_404.detail) == (CheckOutcome.DIE, "ig_http_404")
+
+    r_401 = await checker.check("unauth", platform=Platform.INSTAGRAM)
+    assert (r_401.outcome, r_401.detail) == (CheckOutcome.ERROR, "ig_http_401")
+
+    r_503 = await checker.check("down", platform=Platform.INSTAGRAM)
+    assert (r_503.outcome, r_503.detail) == (CheckOutcome.ERROR, "ig_http_503")
+
+    r_login = await checker.check("walled", platform=Platform.INSTAGRAM)
+    assert (r_login.outcome, r_login.detail) == (CheckOutcome.ERROR, "ig_login_title")
+
+    r_fb = await checker.check("@Fallback_User", platform=Platform.INSTAGRAM)
+    assert (r_fb.outcome, r_fb.platform_uid, r_fb.username) == (
+        CheckOutcome.LIVE,
+        "99887766",
+        "fallback_user",
+    )
+    assert await checker.fetch_profile_info("fallback_user", platform=Platform.INSTAGRAM) == (
+        "@fallback_user",
+        None,
+    )
+
+    r_err = await checker.check("boom", platform=Platform.INSTAGRAM)
+    assert r_err.outcome == CheckOutcome.ERROR
+    assert r_err.detail is not None and "secret" not in r_err.detail
+
+    prof = await checker.fetch_profile_info("puser", platform=Platform.INSTAGRAM)
+    assert prof == ("Profile Name", "https://cdn.ig/a.jpg")
+    await checker.close()
+
+
+@pytest.mark.asyncio
+async def test_tiktok_uid_and_username_edge_matrix() -> None:
+    from src.core.ports import Platform
+
+    class _TTResp:
+        def __init__(self, status_code: int, text: str = "", location: str = "") -> None:
+            self.status_code = status_code
+            self.text = text
+            self.headers = {"location": location} if location else {}
+
+    live_html_default_avt = (
+        '<meta property="og:title" content=" on TikTok">'
+        '<meta property="og:image" content="https://sf16.ibytedtos.com/default.png">'
+        '<meta property="al:android:url" content="snssdk1233://user/profile/9001">'
+    )
+    chain_html = (
+        '<meta property="og:title" content="Kadusa Real on TikTok">'
+        '<meta property="og:image" content="https://p16-sign.tiktokcdn.com/real.jpg">'
+        '<meta property="al:android:url" content="snssdk1180://user/profile/7046049655025468417">'
+    )
+    sess = _FakeSession(
+        [
+            _TTResp(404),
+            _TTResp(200),
+            _TTResp(302, location="https://www.tiktok.com/unknown"),
+            RuntimeError("connect http://u:pw@9.9.9.9:80 failed"),
+            _TTResp(404),
+            _TTResp(500),
+            _TTResp(200, text=live_html_default_avt),
+            RuntimeError("timeout http://u:pw@9.9.9.9:80"),
+            _TTResp(301, location="https://www.tiktok.com/@kadusa38"),
+            _TTResp(200, text=chain_html),
+            _TTResp(301, location="https://www.tiktok.com/404"),
+        ]
+    )
+    checker = CurlCffiFacebookChecker(
+        session=sess,  # type: ignore[arg-type]
+        proxies=["http://u:pw@9.9.9.9:80"],
+        cache_ttl_seconds=0.0,
+    )
+
+    assert (await checker.check("1001", platform=Platform.TIKTOK)).detail == "tt_http_404"
+    assert (await checker.check("1002", platform=Platform.TIKTOK)).detail == "tt_unexpected_200"
+    assert (await checker.check("1003", platform=Platform.TIKTOK)).detail == "tt_unexpected_302"
+
+    r_uid_err = await checker.check("1004", platform=Platform.TIKTOK)
+    assert r_uid_err.outcome == CheckOutcome.ERROR
+    assert r_uid_err.detail is not None and "pw" not in r_uid_err.detail
+
+    assert (await checker.check("u404", platform=Platform.TIKTOK)).detail == "tt_http_404"
+    assert (await checker.check("u500", platform=Platform.TIKTOK)).detail == "tt_http_500"
+
+    r_default = await checker.check("blankname", platform=Platform.TIKTOK)
+    assert (r_default.outcome, r_default.platform_uid) == (CheckOutcome.LIVE, "9001")
+    assert await checker.fetch_profile_info("blankname", platform=Platform.TIKTOK) == (
+        "@blankname",
+        None,
+    )
+
+    r_user_err = await checker.check("utimeout", platform=Platform.TIKTOK)
+    assert r_user_err.outcome == CheckOutcome.ERROR
+    assert r_user_err.detail is not None and "pw" not in r_user_err.detail
+
+    chained = await checker.fetch_profile_info("7046049655025468417", platform=Platform.TIKTOK)
+    assert chained == ("Kadusa Real", "https://p16-sign.tiktokcdn.com/real.jpg")
+    assert await checker.fetch_profile_info("kadusa38", platform=Platform.TIKTOK) == chained
+
+    assert await checker.fetch_profile_info("999999", platform=Platform.TIKTOK) == (None, None)
+    await checker.close()
+
+
+@pytest.mark.asyncio
+async def test_ttl_cache_expiry_and_fb_stream_resolve_boundaries() -> None:
+    from src.core.checker import _TTLCache  # type: ignore[reportPrivateUsage]
+    from src.core.ports import Platform
+
+    cache = _TTLCache[str](ttl_seconds=0.02, max_size=2)
+    cache.put((Platform.FACEBOOK, "1"), "a")
+    cache.put((Platform.FACEBOOK, "2"), "b")
+    await asyncio.sleep(0.03)
+    assert cache.get((Platform.FACEBOOK, "1")) is None
+    cache.put((Platform.FACEBOOK, "3"), "c")
+    cache.put((Platform.FACEBOOK, "4"), "d")
+    cache.put((Platform.FACEBOOK, "5"), "e")
+    assert cache.get((Platform.FACEBOOK, "3")) is None
+    assert cache.get((Platform.FACEBOOK, "5")) == "e"
+
+    class _StreamResp:
+        def __init__(self, status_code: int, chunks: list[bytes], url: str = "") -> None:
+            self.status_code = status_code
+            self.url = url
+            self._chunks = chunks
+            self.closed = False
+
+        async def aiter_content(self) -> Any:
+            for c in self._chunks:
+                yield c
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    split_resp = _StreamResp(
+        200,
+        [b'<html><body>"entity_id":"1000', b'987654321"</body></html>'],
+        url="https://www.facebook.com/vanity.name",
+    )
+    cap_resp = _StreamResp(
+        200,
+        [b"x" * 300_000, b"y" * 300_000, b'"userID":"123456"'],
+        url="https://www.facebook.com/huge",
+    )
+    err_resp = _StreamResp(500, [], url="https://www.facebook.com/err")
+    sess = _FakeSession([split_resp, cap_resp, err_resp])
+    checker = CurlCffiFacebookChecker(session=sess)  # type: ignore[arg-type]
+
+    assert await checker.resolve_uid_from_url("https://www.facebook.com/vanity.name") == "1000987654321"
+    assert split_resp.closed is True
+    assert await checker.resolve_uid_from_url("https://www.facebook.com/huge") is None
+    assert cap_resp.closed is True
+    assert await checker.resolve_uid_from_url("https://www.facebook.com/err") is None
+    assert err_resp.closed is True
+    await checker.close()
+
+
+@pytest.mark.asyncio
+async def test_throttling_middleware_prunes_stale_users() -> None:
+    mw = ThrottlingMiddleware(rate_limit_per_minute=5)
+    for uid in range(1, 10_050):
+        mw._hits[uid] = [0.0]  # type: ignore[reportPrivateUsage]
+
+    msg = MagicMock(spec=Message)
+    msg.from_user = SimpleNamespace(id=999_999)
+    msg.chat = SimpleNamespace(id=999_999, type="private")
+    msg.text = "/start"
+    msg.document = None
+    msg.reply_to_message = None
+    msg.answer = AsyncMock()
+
+    handler = AsyncMock(return_value="ok")
+    assert await mw(handler, msg, {}) == "ok"
+    assert len(mw._hits) < 100  # type: ignore[reportPrivateUsage]
