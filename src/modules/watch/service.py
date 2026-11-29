@@ -577,10 +577,20 @@ class WatchService:
     async def get_watch(self, chat_id: int, watch_id: int) -> WatchItem:
         return await self._require_owned(chat_id, watch_id)
 
-    async def delete_watch(self, chat_id: int, watch_id: int) -> WatchItem:
-        item = await self._require_owned(chat_id, watch_id)
-        await self._repo.delete(item)
-        return item
+    async def delete_watch(
+        self,
+        chat_id: int,
+        watch_id: int,
+        *,
+        item: WatchItem | None = None,
+    ) -> WatchItem:
+        target = (
+            item
+            if (item is not None and item.chat_id == chat_id)
+            else await self._require_owned(chat_id, watch_id)
+        )
+        await self._repo.delete(target)
+        return target
 
     async def list_watches(
         self,
@@ -669,29 +679,45 @@ class WatchService:
         chat_id: int,
         watch_id: int,
         new_status: WatchStatus,
+        *,
+        item: WatchItem | None = None,
     ) -> WatchItem:
-        item = await self._require_owned(chat_id, watch_id)
-        prev = item.status
-        item.status = new_status
+        target = (
+            item
+            if (item is not None and item.chat_id == chat_id)
+            else await self._require_owned(chat_id, watch_id)
+        )
+        prev = target.status
+        target.status = new_status
         now = datetime.now(UTC)
         if new_status in (WatchStatus.DONE, WatchStatus.CANCELLED):
-            item.completed_at = now
+            target.completed_at = now
         elif new_status == WatchStatus.DIE:
-            item.last_checked_at = now
-            item.live_detected_at = None
-            item.die_detected_at = None
-            item.completed_at = None
+            target.last_checked_at = now
+            target.live_detected_at = None
+            target.die_detected_at = None
+            target.completed_at = None
         elif new_status == WatchStatus.LIVE:
-            item.last_checked_at = now
-            item.die_detected_at = None
-            item.completed_at = None
-        return await self._repo.update(item, previous_status=prev)
+            target.last_checked_at = now
+            target.die_detected_at = None
+            target.completed_at = None
+        return await self._repo.update(target, previous_status=prev)
 
-    async def resume_watch(self, chat_id: int, watch_id: int) -> WatchItem:
-        item = await self._require_owned(chat_id, watch_id)
-        res = await self._checker.check(item.uid)
+    async def resume_watch(
+        self,
+        chat_id: int,
+        watch_id: int,
+        *,
+        item: WatchItem | None = None,
+    ) -> WatchItem:
+        target = (
+            item
+            if (item is not None and item.chat_id == chat_id)
+            else await self._require_owned(chat_id, watch_id)
+        )
+        res = await self._checker.check(target.uid)
         next_status = WatchStatus.LIVE if res.outcome == CheckOutcome.LIVE else WatchStatus.DIE
-        return await self.mark_status(chat_id, watch_id, next_status)
+        return await self.mark_status(chat_id, watch_id, next_status, item=target)
 
 
 class WatcherScanService:
@@ -723,13 +749,7 @@ class WatcherScanService:
             grouped.setdefault(item.uid, []).append(item)
 
         sem = asyncio.Semaphore(self._concurrency)
-        hidden_by_chat: dict[int, bool] = {}
         error_count = 0
-
-        async def _get_hidden(chat_id: int) -> bool:
-            if chat_id not in hidden_by_chat:
-                hidden_by_chat[chat_id] = await self._repo.get_chat_hidden(chat_id)
-            return hidden_by_chat[chat_id]
 
         async def _scan_uid(uid: str, uid_items: list[WatchItem]) -> int:
             nonlocal error_count
@@ -775,7 +795,7 @@ class WatcherScanService:
                     )
                     if not locked:
                         continue
-                    latest = await self._repo.get(item.id)
+                    latest, is_hidden = await self._repo.get_with_hidden(item.chat_id, item.id)
                     if (
                         latest is None
                         or latest.status not in (WatchStatus.DIE, WatchStatus.LIVE)
@@ -794,7 +814,7 @@ class WatcherScanService:
                             latest.avatar_url = avatar_url
                     else:
                         latest.die_detected_at = now
-                    latest.is_hidden = await _get_hidden(latest.chat_id)
+                    latest.is_hidden = is_hidden
                     try:
                         if expected_status == WatchStatus.LIVE:
                             await self._notifier.notify_live(latest)

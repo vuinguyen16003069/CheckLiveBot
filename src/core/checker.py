@@ -124,11 +124,13 @@ class CurlCffiFacebookChecker:
         session: AsyncSession[Any] | None = None,
         verify_delay_seconds: float = 0.5,
         max_clients: int = 100,
+        cache_ttl_seconds: float = 5.0,
     ) -> None:
         self._timeout = timeout_seconds
         self._connect_timeout = min(2.0, timeout_seconds * 0.5)
         self._max_retries = max(1, max_retries)
         self._verify_delay = max(0.0, verify_delay_seconds)
+        self._cache_ttl = max(0.0, cache_ttl_seconds)
         self._proxy_pool = ProxyPool(proxies)
         self._owns_session = session is None
         self._session: AsyncSession[Any] = session or AsyncSession(
@@ -154,6 +156,7 @@ class CurlCffiFacebookChecker:
         self._http_sem = asyncio.Semaphore(max(1, max_clients))
         self._inflight: dict[str, asyncio.Task[UidCheckResult]] = {}
         self._profile_inflight: dict[str, asyncio.Task[tuple[str | None, str | None]]] = {}
+        self._check_cache: dict[str, tuple[float, UidCheckResult]] = {}
         self._rate_limit_until = 0.0
         self._consecutive_rate_limits = 0
 
@@ -164,16 +167,26 @@ class CurlCffiFacebookChecker:
         await self.close()
 
     async def check(self, uid: str) -> UidCheckResult:
+        if self._cache_ttl > 0:
+            cached = self._check_cache.get(uid)
+            if cached is not None and cached[0] > time.monotonic():
+                return cached[1]
         task = self._inflight.get(uid)
         if task is None:
             task = asyncio.create_task(self._check_direct(uid))
             self._inflight[uid] = task
             task.add_done_callback(lambda done: self._release(uid, done))
-        return await asyncio.shield(task)
+        result = await asyncio.shield(task)
+        if self._cache_ttl > 0 and result.outcome != CheckOutcome.ERROR:
+            self._store_cache(self._check_cache, uid, result)
+        return result
 
     async def verify_live(self, uid: str) -> UidCheckResult:
         await asyncio.sleep(self._verify_delay)
-        return await self._check_direct(uid)
+        result = await self._check_direct(uid)
+        if self._cache_ttl > 0 and result.outcome != CheckOutcome.ERROR:
+            self._store_cache(self._check_cache, uid, result)
+        return result
 
     async def fetch_profile_info(self, uid: str) -> tuple[str | None, str | None]:
         task = self._profile_inflight.get(uid)
@@ -182,6 +195,16 @@ class CurlCffiFacebookChecker:
             self._profile_inflight[uid] = task
             task.add_done_callback(lambda done: self._release_profile(uid, done))
         return await asyncio.shield(task)
+
+    def _store_cache(self, store: dict[str, tuple[float, Any]], key: str, value: Any) -> None:
+        now = time.monotonic()
+        if len(store) >= 512:
+            expired = [k for k, (exp, _) in store.items() if exp <= now]
+            for k in expired:
+                del store[k]
+            if len(store) >= 512:
+                store.pop(next(iter(store)), None)
+        store[key] = (now + self._cache_ttl, value)
 
     async def _fetch_profile_direct(self, uid: str) -> tuple[str | None, str | None]:
         url = f"https://www.facebook.com/profile.php?id={uid}"

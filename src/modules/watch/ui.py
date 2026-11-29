@@ -50,6 +50,9 @@ class DealDraft(BaseModel):
     note: str = ""
     price: str = ""
     faq: str = ""
+    orig_note: str = ""
+    orig_price: str = ""
+    orig_faq: str = ""
     wizard_message_id: int | None = None
     edit_watch_id: int | None = None
 
@@ -65,9 +68,24 @@ def build_reply_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
-def build_wizard_keyboard(step: int, *, min_step: int = 1) -> InlineKeyboardMarkup:
+def build_wizard_keyboard(
+    step: int,
+    *,
+    min_step: int = 1,
+    is_edit: bool = False,
+) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    if step == 3:
+    skip_label = "⏭ Giữ nguyên" if is_edit else "⏭ Bỏ qua"
+    if step == 2:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=skip_label,
+                    callback_data=WizardCallback(action="skip_note").pack(),
+                )
+            ]
+        )
+    elif step == 3:
         rows.append(
             [
                 InlineKeyboardButton(
@@ -83,6 +101,15 @@ def build_wizard_keyboard(step: int, *, min_step: int = 1) -> InlineKeyboardMark
                 )
             ]
         )
+        if is_edit:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="⏭ Giữ nguyên",
+                        callback_data=WizardCallback(action="keep_price").pack(),
+                    )
+                ]
+            )
     elif step == 4:
         rows.append(
             [
@@ -98,6 +125,14 @@ def build_wizard_keyboard(step: int, *, min_step: int = 1) -> InlineKeyboardMark
                     text="583",
                     callback_data=WizardCallback(action="pick_faq", value="583").pack(),
                 ),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=skip_label,
+                    callback_data=WizardCallback(action="skip_faq").pack(),
+                )
             ]
         )
 
@@ -130,10 +165,15 @@ def format_wizard_step(step: int, draft: DealDraft) -> str:
 
     if draft.edit_watch_id is not None:
         header = f"✏️ <b>SỬA KÈO #{draft.edit_watch_id}</b>"
+        cur_note = f" (hiện tại: <i>{html.escape(draft.orig_note)}</i>)" if draft.orig_note else ""
+        cur_price = (
+            f" (hiện tại: <i>{html.escape(draft.orig_price)}</i>)" if draft.orig_price else ""
+        )
+        cur_faq = f" (hiện tại: <i>{html.escape(draft.orig_faq)}</i>)" if draft.orig_faq else ""
         prompts = {
-            2: "📝 <b>Bước 1/3 — Nhập ghi chú mới</b> cho kèo (VD: <code>Kèo 1</code>):",
-            3: "💰 <b>Bước 2/3 — Chọn nhanh giá mới bên dưới</b> hoặc gõ giá bất kỳ:",
-            4: "❓ <b>Bước 3/3 — Chọn nhanh FAQ mới bên dưới</b> hoặc gõ lưu ý bất kỳ (gõ <code>-</code> để bỏ trống):",
+            2: f"📝 <b>Bước 1/3 — Nhập ghi chú mới</b>{cur_note}:",
+            3: f"💰 <b>Bước 2/3 — Chọn nhanh giá mới bên dưới</b> hoặc gõ giá bất kỳ{cur_price}:",
+            4: f"❓ <b>Bước 3/3 — Chọn nhanh FAQ mới bên dưới</b> hoặc gõ lưu ý bất kỳ{cur_faq}:",
         }
     else:
         header = "📌 <b>LÊN KÈO NHANH</b>"

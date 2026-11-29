@@ -116,14 +116,7 @@ class TelegramBulkNotifier:
 
 def build_single_check_markup(uid: str, outcome: CheckOutcome) -> InlineKeyboardMarkup:
     row: list[InlineKeyboardButton] = []
-    if outcome == CheckOutcome.LIVE:
-        row.append(
-            InlineKeyboardButton(
-                text="🔗 Mở Facebook",
-                url=f"https://www.facebook.com/profile.php?id={uid}",
-            )
-        )
-    elif outcome == CheckOutcome.DIE:
+    if outcome in (CheckOutcome.LIVE, CheckOutcome.DIE):
         row.append(
             InlineKeyboardButton(
                 text="➕ Lên kèo UID này",
@@ -136,17 +129,7 @@ def build_single_check_markup(uid: str, outcome: CheckOutcome) -> InlineKeyboard
             callback_data=RecheckSingleCallback(uid=uid).pack(),
         )
     )
-    rows: list[list[InlineKeyboardButton]] = [row]
-    if outcome == CheckOutcome.LIVE:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="➕ Lên kèo UID này",
-                    callback_data=QuickWatchCallback(uid=uid).pack(),
-                )
-            ]
-        )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(inline_keyboard=[row])
 
 
 def create_bulk_router(bulk_service: BulkCheckService) -> Router:

@@ -19,20 +19,12 @@ class BulkSummary(BaseModel):
     truncated: int = 0
 
 
-def extract_fb_url(raw: str) -> str | None:
-    """Return normalized https Facebook profile/share URL if raw is a Facebook link."""
-    text = raw.strip()
-    if not text or "\n" in text or " " in text:
-        return None
-    match = re.match(
-        r"^(?:https?://)?(?:(?:www|m|mbasic|web)\.)?(?:facebook|fb)\.com/([^\s?#]+)",
-        text,
-        re.IGNORECASE,
-    )
-    if not match:
-        return None
-    first_segment = match.group(1).strip("/").split("/", 1)[0].lower()
-    if not first_segment or first_segment in {
+_FB_URL_RE = re.compile(
+    r"^(?:https?://)?(?:(?:www|m|mbasic|web)\.)?(?:facebook|fb)\.com/([^\s?#]+)",
+    re.IGNORECASE,
+)
+_FB_NON_PROFILE_SEGMENTS = frozenset(
+    {
         "login",
         "groups",
         "watch",
@@ -52,7 +44,32 @@ def extract_fb_url(raw: str) -> str | None:
         "pages",
         "hashtag",
         "search",
-    }:
+    }
+)
+_UID_PATTERNS = (
+    re.compile(r"(?:profile\.php\?[^#\s]*\bid=)([1-9]\d{0,19})", re.IGNORECASE),
+    re.compile(
+        r"(?:(?:facebook|fb)\.com/people/[^/?#\s]+/)([1-9]\d{0,19})(?:[/?#\s]|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:https?://)?(?:(?:www|m|mbasic|web)\.)?(?:facebook|fb)\.com/([1-9]\d{0,19})(?:[/?#\s]|$)",
+        re.IGNORECASE,
+    ),
+)
+_UID_TOKEN_RE = re.compile(r"\b([1-9]\d{4,19})\b")
+
+
+def extract_fb_url(raw: str) -> str | None:
+    """Return normalized https Facebook profile/share URL if raw is a Facebook link."""
+    text = raw.strip()
+    if not text or "\n" in text or " " in text:
+        return None
+    match = _FB_URL_RE.match(text)
+    if not match:
+        return None
+    first_segment = match.group(1).strip("/").split("/", 1)[0].lower()
+    if not first_segment or first_segment in _FB_NON_PROFILE_SEGMENTS:
         return None
     return text if text.lower().startswith(("http://", "https://")) else f"https://{text}"
 
@@ -63,12 +80,8 @@ def extract_uid(raw: str) -> str | None:
         return None
     if text.isascii() and text.isdigit():
         return text if len(text) <= 20 and text[0] != "0" else None
-    for pattern in (
-        r"(?:profile\.php\?[^#\s]*\bid=)([1-9]\d{0,19})",
-        r"(?:(?:facebook|fb)\.com/people/[^/?#\s]+/)([1-9]\d{0,19})(?:[/?#\s]|$)",
-        r"(?:https?://)?(?:(?:www|m|mbasic|web)\.)?(?:facebook|fb)\.com/([1-9]\d{0,19})(?:[/?#\s]|$)",
-    ):
-        if match := re.search(pattern, text, re.IGNORECASE):
+    for pattern in _UID_PATTERNS:
+        if match := pattern.search(text):
             return match.group(1)
     return None
 
@@ -88,7 +101,7 @@ def extract_uids_from_text(text: str, max_uids: int = 50000) -> tuple[list[str],
             continue
         uid = extract_uid(stripped)
         if uid is None:
-            token_match = re.search(r"\b([1-9]\d{4,19})\b", stripped)
+            token_match = _UID_TOKEN_RE.search(stripped)
             uid = token_match.group(1) if token_match else None
         if uid is None:
             skipped += 1

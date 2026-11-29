@@ -6,6 +6,7 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from aiogram import Bot, F, Router
+from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
@@ -244,6 +245,11 @@ def create_watch_router(watch_service: WatchService) -> Router:
         if not raw:
             await _start_wizard(message, state, DealDraft(), step=1)
             return
+        if message.bot is not None:
+            with contextlib.suppress(Exception):
+                await message.bot.send_chat_action(
+                    chat_id=message.chat.id, action=ChatAction.TYPING
+                )
         try:
             item = await watch_service.add_watch(message.chat.id, _user_id(message), raw)
         except DuplicateWatchError as exc:
@@ -351,7 +357,7 @@ def create_watch_router(watch_service: WatchService) -> Router:
             await query.answer()
             return
 
-        if action not in ("pick_price", "pick_faq", "skip_faq"):
+        if action not in ("skip_note", "pick_price", "keep_price", "pick_faq", "skip_faq"):
             await query.answer()
             return
 
@@ -360,13 +366,50 @@ def create_watch_router(watch_service: WatchService) -> Router:
             await query.answer("Phiên nhập đã hết hạn, vui lòng bấm Lên kèo lại.", show_alert=True)
             return
 
+        if action == "skip_note":
+            draft.note = (
+                draft.orig_note
+                if draft.edit_watch_id is not None and draft.orig_note
+                else "Theo dõi nhanh"
+            )
+            await _start_wizard(msg, state, draft, step=3, edit_existing=True)
+            await query.answer(
+                "⏭ Đã giữ ghi chú." if draft.edit_watch_id else "⏭ Đã bỏ qua ghi chú."
+            )
+            return
+
+        if action == "keep_price":
+            draft.price = draft.orig_price or "0"
+            await _start_wizard(msg, state, draft, step=4, edit_existing=True)
+            await query.answer(f"⏭ Giữ nguyên giá {draft.price}")
+            return
+
+        if action == "skip_note":
+            draft.note = (
+                draft.orig_note
+                if draft.edit_watch_id is not None and draft.orig_note
+                else "Theo dõi nhanh"
+            )
+            await _start_wizard(msg, state, draft, step=3, edit_existing=True)
+            await query.answer("⏭ Đã giữ ghi chú." if draft.edit_watch_id else "⏭ Đã bỏ qua ghi chú.")
+            return
+
+        if action == "keep_price":
+            draft.price = draft.orig_price or "0"
+            await _start_wizard(msg, state, draft, step=4, edit_existing=True)
+            await query.answer(f"⏭ Giữ nguyên giá {draft.price}")
+            return
+
         if action == "pick_price":
             draft.price = callback_data.value
             await _start_wizard(msg, state, draft, step=4, edit_existing=True)
             await query.answer(f"💰 Đã chọn giá {callback_data.value}")
             return
 
-        draft.faq = callback_data.value if action == "pick_faq" else ""
+        if action == "pick_faq":
+            draft.faq = callback_data.value
+        else:
+            draft.faq = draft.orig_faq if draft.edit_watch_id is not None else ""
         toast = "✅ Đã cập nhật kèo!" if draft.edit_watch_id is not None else "✅ Đã lên kèo!"
         await _finalize_wizard(
             msg, state, watch_service, draft, query.from_user.id, edit_existing=True
@@ -455,6 +498,7 @@ def create_watch_router(watch_service: WatchService) -> Router:
         chat_id = msg.chat.id
 
         try:
+            target: WatchItem | None = None
             if action in ("edit", "delete", "delete_confirm", "cancel", "done", "continue"):
                 target = await watch_service.get_watch(chat_id, watch_id)
                 if not await is_actor_authorized(
@@ -470,11 +514,17 @@ def create_watch_router(watch_service: WatchService) -> Router:
                 await state.clear()
 
             if action == "edit":
-                item = await watch_service.get_watch(chat_id, watch_id)
+                item = target or await watch_service.get_watch(chat_id, watch_id)
                 await _start_wizard(
                     msg,
                     state,
-                    DealDraft(uid=item.uid, edit_watch_id=item.id),
+                    DealDraft(
+                        uid=item.uid,
+                        orig_note=item.note,
+                        orig_price=item.price,
+                        orig_faq=item.faq,
+                        edit_watch_id=item.id,
+                    ),
                     step=2,
                     edit_existing=True,
                 )
@@ -488,14 +538,14 @@ def create_watch_router(watch_service: WatchService) -> Router:
                 item = await watch_service.get_watch(chat_id, watch_id)
                 text, markup = format_watch_card(item), _back_keyboard(item)
             elif action == "delete":
-                item = await watch_service.get_watch(chat_id, watch_id)
+                item = target or await watch_service.get_watch(chat_id, watch_id)
                 text = (
                     f"{format_watch_card(item)}\n\n⚠️ <b>Bạn chắc chắn muốn xóa kèo #{item.id}?</b>"
                 )
                 markup = build_delete_confirm_keyboard(item.id)
                 toast = "Bấm xác nhận để xóa."
             elif action == "delete_confirm":
-                deleted = await watch_service.delete_watch(chat_id, watch_id)
+                deleted = await watch_service.delete_watch(chat_id, watch_id, item=target)
                 text = f"🗑 Đã xóa kèo <b>#{deleted.id}</b> (<code>{deleted.uid}</code>)."
                 markup = None
                 toast = "🗑 Đã xóa kèo."
@@ -522,14 +572,14 @@ def create_watch_router(watch_service: WatchService) -> Router:
                     return
             elif action in ("done", "cancel", "continue"):
                 if action == "continue":
-                    item = await watch_service.resume_watch(chat_id, watch_id)
+                    item = await watch_service.resume_watch(chat_id, watch_id, item=target)
                     toast = "🔄 Đã tiếp tục theo dõi kèo."
                 else:
                     status, toast = {
                         "done": (WatchStatus.DONE, "✅ Đã đánh dấu Done kèo."),
                         "cancel": (WatchStatus.CANCELLED, "❌ Đã hủy kèo."),
                     }[action]
-                    item = await watch_service.mark_status(chat_id, watch_id, status)
+                    item = await watch_service.mark_status(chat_id, watch_id, status, item=target)
                 text, markup = format_watch_card(item), build_watch_keyboard(item)
             else:
                 await query.answer("Hành động không hợp lệ.", show_alert=True)
@@ -577,8 +627,11 @@ async def _save_draft(state: FSMContext, step: int, draft: DealDraft) -> None:
 
 
 def _step_view(step: int, draft: DealDraft) -> tuple[str, InlineKeyboardMarkup]:
-    min_step = 2 if draft.edit_watch_id is not None else 1
-    return format_wizard_step(step, draft), build_wizard_keyboard(step=step, min_step=min_step)
+    is_edit = draft.edit_watch_id is not None
+    min_step = 2 if is_edit else 1
+    return format_wizard_step(step, draft), build_wizard_keyboard(
+        step=step, min_step=min_step, is_edit=is_edit
+    )
 
 
 async def _start_wizard(
@@ -650,6 +703,11 @@ async def _finalize_wizard(
     note = draft.note or "Theo dõi nhanh"
     price = draft.price or "0"
     await state.clear()
+
+    active_bot = bot or message.bot
+    if active_bot is not None:
+        with contextlib.suppress(Exception):
+            await active_bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
 
     async def show(text: str, markup: InlineKeyboardMarkup) -> None:
         if edit_existing:

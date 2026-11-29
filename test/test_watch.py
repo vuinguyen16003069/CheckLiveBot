@@ -176,7 +176,8 @@ def test_parse_add_line_duration_and_card_formatting() -> None:
 
 def test_ui_keyboards_list_formats_and_wizard_recovery() -> None:
     stats = WatchStats(total=10, die=4, live=2, done=4, cancelled=0)
-    assert "Đang chờ: <b>4</b>" in format_welcome_dashboard(stats)
+    assert "Chờ LIVE: <b>4</b>" in format_welcome_dashboard(stats)
+    assert "Chờ DIE: <b>2</b>" in format_welcome_dashboard(stats)
     assert "Tổng số kèo: <b>10</b>" in format_watch_stats(stats)
 
     rk = build_reply_keyboard()
@@ -561,7 +562,7 @@ async def test_cmd_start_attaches_persistent_reply_keyboard_and_dashboard() -> N
     )
 
     assert len(sent_messages) == 1
-    assert "Đang chờ: <b>0</b>" in sent_messages[0].text
+    assert "Chờ LIVE: <b>0</b>" in sent_messages[0].text
     reply_kb = sent_messages[0].kwargs.get("reply_markup")
     assert isinstance(reply_kb, ReplyKeyboardMarkup)
     assert reply_kb.is_persistent is True
@@ -1408,7 +1409,7 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     assert live_watch.die_detected_at is None
     assert live_watch.fb_name == "Trang Linh"
     assert "Tiến trình:" not in format_watch_card(live_watch)
-    assert "<b>UID</b> <code>300001</code> - <b>LIVE</b>" in format_watch_card(live_watch)
+    assert "<b>UID</b> <code>300001</code> - <b>LIVE (chờ DIE)</b>" in format_watch_card(live_watch)
     assert [it.id for it in await repo.list_active_items()] == [live_watch.id]
 
     # 2. Scanner ignores unchanged LIVE, rejects false DIE on double verify, notifies confirmed DIE
@@ -1519,5 +1520,48 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     assert pool.healthy_count() == 0
     pool.report_success("http://p1:8080")
     assert pool.healthy_count() == 1
+
+    # 9. UI Wizard skip/keep buttons + short-TTL checker cache (skips ERROR & verify_live bypasses)
+    from src.core.checker import CurlCffiFacebookChecker
+
+    kb2_new = build_wizard_keyboard(step=2, is_edit=False)
+    assert kb2_new.inline_keyboard[0][0].text == "⏭ Bỏ qua"
+    kb2_edit = build_wizard_keyboard(step=2, min_step=2, is_edit=True)
+    assert kb2_edit.inline_keyboard[0][0].text == "⏭ Giữ nguyên"
+    kb3_edit = build_wizard_keyboard(step=3, min_step=2, is_edit=True)
+    assert any(b.text == "⏭ Giữ nguyên" for row in kb3_edit.inline_keyboard for b in row)
+    kb4_new = build_wizard_keyboard(step=4, is_edit=False)
+    assert any(b.text == "⏭ Bỏ qua" for row in kb4_new.inline_keyboard for b in row)
+    assert "hiện tại: <i>Note cũ</i>" in format_wizard_step(
+        2, DealDraft(uid="10001", orig_note="Note cũ", edit_watch_id=5)
+    )
+
+    session = MagicMock()
+    live_resp = MagicMock(
+        status_code=200,
+        json=MagicMock(
+            return_value={
+                "data": {
+                    "height": 50,
+                    "width": 50,
+                    "is_silhouette": False,
+                    "url": "https://scontent.xx.fbcdn.net/a.jpg",
+                }
+            }
+        ),
+    )
+    session.get = AsyncMock(return_value=live_resp)
+    cached_checker = CurlCffiFacebookChecker(
+        session=session, verify_delay_seconds=0.0, cache_ttl_seconds=5.0
+    )
+    r1 = await cached_checker.check("4")
+    r2 = await cached_checker.check("4")
+    assert r1.outcome == CheckOutcome.LIVE
+    assert r2.outcome == CheckOutcome.LIVE
+    assert session.get.await_count == 1  # 2nd check served from 5s cache
+    r3 = await cached_checker.verify_live("4")
+    assert r3.outcome == CheckOutcome.LIVE
+    assert session.get.await_count == 2  # verify_live always hits network
+    await cached_checker.close()
 
     await redis.aclose()

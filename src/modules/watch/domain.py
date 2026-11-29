@@ -157,10 +157,10 @@ def format_watch_card(item: WatchItem, title: str | None = None) -> str:
     price_val = _spoiler(html.escape(_format_price(item.price)), item.is_hidden)
 
     if item.status == WatchStatus.LIVE:
-        label = "đã Sống lại" if item.live_detected_at is not None else "LIVE"
+        label = "đã Sống lại" if item.live_detected_at is not None else "LIVE (chờ DIE)"
         uid_line = f"✅ <b>UID</b> {uid_val} - <b>{label}</b>"
     elif item.status == WatchStatus.DIE:
-        label = "đã DIE" if item.die_detected_at is not None else "DIE"
+        label = "đã DIE" if item.die_detected_at is not None else "DIE (chờ LIVE)"
         uid_line = f"❌ <b>UID</b> {uid_val} - <b>{label}</b>"
     elif item.status == WatchStatus.DONE:
         uid_line = f"✅ <b>UID</b> {uid_val} - <b>DONE</b>"
@@ -267,8 +267,8 @@ def format_watch_list(
 
 def format_welcome_dashboard(stats: WatchStats) -> str:
     summary = (
-        f"🔴 Đang chờ: <b>{stats.die}</b> | "
-        f"🟢 LIVE: <b>{stats.live}</b> | "
+        f"🔴 Chờ LIVE: <b>{stats.die}</b> | "
+        f"🟢 Chờ DIE: <b>{stats.live}</b> | "
         f"✅ Done: <b>{stats.done}</b> | "
         f"📦 Tổng: <b>{stats.total}</b>"
     )
@@ -285,8 +285,8 @@ def format_watch_stats(stats: WatchStats) -> str:
     return (
         "📊 <b>Thống kê kèo hiện có</b>\n\n"
         f"• Tổng số kèo: <b>{stats.total}</b>\n"
-        f"• 🔴 Đang theo dõi (DIE): <b>{stats.die}</b>\n"
-        f"• 🟢 Đã về LIVE: <b>{stats.live}</b>\n"
+        f"• 🔴 Đang theo dõi (chờ LIVE): <b>{stats.die}</b>\n"
+        f"• 🟢 Đang theo dõi (chờ DIE): <b>{stats.live}</b>\n"
         f"• ✅ Đã Done: <b>{stats.done}</b>\n"
         f"• ❌ Đã Hủy: <b>{stats.cancelled}</b>"
     )
