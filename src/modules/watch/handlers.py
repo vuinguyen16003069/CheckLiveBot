@@ -370,7 +370,7 @@ class TelegramWatchNotifier:
             )
 
 
-def create_watch_router(watch_service: WatchService) -> Router:
+def create_watch_router(watch_service: WatchService, *, poll_interval_seconds: int = 15) -> Router:
     router = Router(name="watch")
     cached_bot_username: str | None = None
     bot_username_loaded = False
@@ -438,7 +438,7 @@ def create_watch_router(watch_service: WatchService) -> Router:
 
         stats = await watch_service.get_stats(message.chat.id)
         await message.answer(
-            format_welcome_dashboard(stats),
+            format_welcome_dashboard(stats, poll_interval_seconds=poll_interval_seconds),
             reply_markup=build_reply_keyboard(),
         )
 

@@ -175,8 +175,8 @@ def test_parse_add_line_duration_and_card_formatting() -> None:
 
 def test_ui_keyboards_list_formats_and_wizard_recovery() -> None:
     stats = WatchStats(total=10, die=4, live=2, done=4, cancelled=0)
-    assert "Chờ LIVE: <b>4</b>" in format_welcome_dashboard(stats)
-    assert "Chờ DIE: <b>2</b>" in format_welcome_dashboard(stats)
+    assert "Chờ LIVE (DIE): <b>4</b>" in format_welcome_dashboard(stats)
+    assert "Chờ DIE (LIVE): <b>2</b>" in format_welcome_dashboard(stats)
     assert "Tổng số kèo: <b>10</b>" in format_watch_stats(stats)
 
     rk = build_reply_keyboard()
@@ -547,7 +547,7 @@ async def test_cmd_start_attaches_persistent_reply_keyboard_and_dashboard() -> N
     )
 
     assert len(sent_messages) == 1
-    assert "Chờ LIVE: <b>0</b>" in sent_messages[0].text
+    assert "Chờ LIVE (DIE): <b>0</b>" in sent_messages[0].text
     reply_kb = sent_messages[0].kwargs.get("reply_markup")
     assert isinstance(reply_kb, ReplyKeyboardMarkup)
     assert reply_kb.is_persistent is True
@@ -1668,8 +1668,9 @@ def test_watch_domain_multi_platform_cards_notifications_and_xss_safety() -> Non
     assert "[IG]" in die_msg
 
     welcome = format_welcome_dashboard(WatchStats(total=5, die=2, live=1, done=1, cancelled=1))
-    assert "Facebook, Instagram, TikTok" in welcome
+    assert "FB · IG · TIKTOK" in welcome
     assert "<b>5</b>" in welcome
+    assert "<b>15s / lần</b>" in welcome
 
 
 @pytest.mark.asyncio

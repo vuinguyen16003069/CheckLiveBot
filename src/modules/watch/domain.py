@@ -318,19 +318,17 @@ def format_watch_list(
     return "\n\n".join(blocks)
 
 
-def format_welcome_dashboard(stats: WatchStats) -> str:
-    summary = (
-        f"🔴 Chờ LIVE: <b>{stats.die}</b> | "
-        f"🟢 Chờ DIE: <b>{stats.live}</b> | "
-        f"✅ Done: <b>{stats.done}</b> | "
-        f"📦 Tổng: <b>{stats.total}</b>"
-    )
+def format_welcome_dashboard(stats: WatchStats, *, poll_interval_seconds: int = 15) -> str:
+    active = stats.die + stats.live
     return (
-        "👋 <b>Chào mừng đến với CheckLiveBot</b>\n\n"
-        f"📊 {summary}\n\n"
-        "✨ <b>Dùng nhanh:</b>\n"
-        "• Chọn 1 - 4 nút ở dưới: <b>Lên kèo</b>, <b>Danh sách</b>, <b>Check nhanh</b>, <b>Thống kê</b>\n"
-        "• Hoặc dán thẳng <b>UID / link Facebook, Instagram, TikTok / nhiều dòng / file .txt</b>"
+        "🎉 <b>CHÀO MỪNG ĐẾN VỚI CHECKLIVEBOT</b>\n\n"
+        f"📋 <b>Theo dõi:</b> <b>{active}</b> kèo\n"
+        f"  ├ 🔴 Chờ LIVE (DIE): <b>{stats.die}</b>\n"
+        f"  └ 🟢 Chờ DIE (LIVE): <b>{stats.live}</b>\n"
+        f"✅ Đã Done: <b>{stats.done}</b>  ·  📦 Tổng: <b>{stats.total}</b>\n"
+        f"🔄 Chu kỳ quét: <b>{poll_interval_seconds}s / lần</b>\n\n"
+        "⇨ <b>Dùng nhanh:</b> dán thẳng <b>UID / link FB · IG · TikTok · @user · file .txt</b> "
+        "hoặc chọn 1 - 4 nút bên dưới."
     )
 
 

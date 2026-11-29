@@ -131,7 +131,9 @@ async def run_bot(settings: Settings) -> None:
     throttle = ThrottlingMiddleware(limit_per_minute=settings.user_rate_limit_per_minute)
     dp.message.middleware(throttle)
     dp.callback_query.middleware(throttle)
-    dp.include_router(create_watch_router(watch_service))
+    dp.include_router(
+        create_watch_router(watch_service, poll_interval_seconds=settings.poll_interval_seconds)
+    )
     dp.include_router(create_bulk_router(bulk_service))
 
     with contextlib.suppress(Exception):
