@@ -79,10 +79,11 @@ def build_wizard_keyboard(
     skip_btn: InlineKeyboardButton | None = None
 
     if step == 2:
-        skip_btn = InlineKeyboardButton(
-            text=skip_label,
-            callback_data=WizardCallback(action="skip_note").pack(),
-        )
+        if is_edit:
+            skip_btn = InlineKeyboardButton(
+                text="⏭ Giữ nguyên",
+                callback_data=WizardCallback(action="skip_note").pack(),
+            )
     elif step == 3:
         rows.append(
             [

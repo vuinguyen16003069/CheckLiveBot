@@ -1530,7 +1530,7 @@ async def test_continuous_die_live_lifecycle_avatar_cache_and_p0_p2_guards() -> 
     from src.core.checker import CurlCffiFacebookChecker
 
     kb2_new = build_wizard_keyboard(step=2, is_edit=False)
-    assert [b.text for b in kb2_new.inline_keyboard[0]] == ["⬅️ Quay lại", "⏭ Bỏ qua", "❌ Hủy"]
+    assert [b.text for b in kb2_new.inline_keyboard[0]] == ["⬅️ Quay lại", "❌ Hủy"]
     kb2_edit = build_wizard_keyboard(step=2, min_step=2, is_edit=True)
     assert [b.text for b in kb2_edit.inline_keyboard[0]] == ["⏭ Giữ nguyên", "❌ Hủy"]
     kb3_edit = build_wizard_keyboard(step=3, min_step=2, is_edit=True)
