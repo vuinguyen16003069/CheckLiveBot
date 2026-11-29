@@ -19,13 +19,40 @@ class BulkSummary(BaseModel):
     truncated: int = 0
 
 
-_FB_URL_RE = re.compile(
-    r"^(?:https?://)?(?:(?:www|m|mbasic|web)\.)?(?:facebook|fb)\.com/([^\s?#]+)",
-    re.IGNORECASE,
-)
+def _is_ig_reserved(user: str) -> bool:
+    return user in {
+        "p",
+        "reel",
+        "reels",
+        "stories",
+        "explore",
+        "accounts",
+        "direct",
+        "about",
+        "legal",
+        "developer",
+        "developers",
+        "tv",
+        "api",
+        "web",
+        "static",
+        "ad_tools",
+    }
 
-_FB_NON_PROFILE_SEGMENTS = frozenset(
-    {
+
+def extract_fb_url(raw: str) -> str | None:
+    text = raw.strip()
+    if not text or "\n" in text or " " in text:
+        return None
+    match = re.match(
+        r"^(?:https?://)?(?:(?:www|m|mbasic|web)\.)?(?:facebook|fb)\.com/([^\s?#]+)",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    first_segment = match.group(1).strip("/").split("/", 1)[0].lower()
+    if not first_segment or first_segment in {
         "login",
         "groups",
         "watch",
@@ -45,53 +72,7 @@ _FB_NON_PROFILE_SEGMENTS = frozenset(
         "pages",
         "hashtag",
         "search",
-    }
-)
-
-_UID_PATTERNS = (
-    re.compile(r"(?:profile\.php\?[^#\s]*\bid=)([1-9]\d{0,19})", re.IGNORECASE),
-    re.compile(
-        r"(?:(?:facebook|fb)\.com/people/[^/?#\s]+/)([1-9]\d{0,19})(?:[/?#\s]|$)",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:https?://)?(?:(?:www|m|mbasic|web)\.)?(?:facebook|fb)\.com/([1-9]\d{0,19})(?:[/?#\s]|$)",
-        re.IGNORECASE,
-    ),
-)
-
-_UID_TOKEN_RE = re.compile(r"\b([1-9]\d{4,19})\b")
-
-_IG_RESERVED = {
-    "p",
-    "reel",
-    "reels",
-    "stories",
-    "explore",
-    "accounts",
-    "direct",
-    "about",
-    "legal",
-    "developer",
-    "developers",
-    "tv",
-    "api",
-    "web",
-    "static",
-    "ad_tools",
-}
-
-
-def extract_fb_url(raw: str) -> str | None:
-    """Return normalized https Facebook profile/share URL if raw is a Facebook link."""
-    text = raw.strip()
-    if not text or "\n" in text or " " in text:
-        return None
-    match = _FB_URL_RE.match(text)
-    if not match:
-        return None
-    first_segment = match.group(1).strip("/").split("/", 1)[0].lower()
-    if not first_segment or first_segment in _FB_NON_PROFILE_SEGMENTS:
+    }:
         return None
     return text if text.lower().startswith(("http://", "https://")) else f"https://{text}"
 
@@ -100,27 +81,57 @@ def _is_tiktok_snowflake_uid(value: str) -> bool:
     return len(value) == 19 and value[0] in ("6", "7", "8") and value.isascii() and value.isdigit()
 
 
+def _is_possible_ig_numeric_uid(value: str) -> bool:
+    return (
+        10 <= len(value) <= 11
+        and value.isascii()
+        and value.isdigit()
+        and value[0] != "0"
+        and not value.startswith(("1000", "2053"))
+    )
+
+
+def extract_ig_numeric_prefix(raw: str) -> str | None:
+    match = re.match(r"^ig:@?([1-9]\d{4,19})$", raw.strip(), re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def extract_ambiguous_handle(raw: str) -> str | None:
+    match = re.match(r"^@([A-Za-z0-9._]{2,30})$", raw.strip())
+    if not match:
+        return None
+    handle = match.group(1).lower()
+    if handle.isdigit() or _is_ig_reserved(handle):
+        return None
+    return handle
+
+
 def extract_uid(raw: str) -> str | None:
     text = raw.strip()
     if not text:
         return None
     if text.isascii() and text.isdigit():
         return text if len(text) <= 20 and text[0] != "0" else None
-    for pattern in _UID_PATTERNS:
-        if match := pattern.search(text):
+    for pattern in (
+        r"(?:profile\.php\?[^#\s]*\bid=)([1-9]\d{0,19})",
+        r"(?:(?:facebook|fb)\.com/people/[^/?#\s]+/)([1-9]\d{0,19})(?:[/?#\s]|$)",
+        r"(?:https?://)?(?:(?:www|m|mbasic|web)\.)?(?:facebook|fb)\.com/([1-9]\d{0,19})(?:[/?#\s]|$)",
+    ):
+        if match := re.search(pattern, text, re.IGNORECASE):
             return match.group(1)
     return None
 
 
 def extract_target(raw: str) -> tuple[Platform, str] | None:
-    """Detect FB UID/URL, IG URL/`ig:<user>`, or TikTok URL/`tt:<user|uid>`."""
     text = raw.strip()
     if not text:
         return None
 
+    if match := re.match(r"^fb:([1-9]\d{0,19})$", text, re.IGNORECASE):
+        return Platform.FACEBOOK, match.group(1)
     if match := re.match(r"^ig:@?([A-Za-z0-9._]{1,30})$", text, re.IGNORECASE):
         user = match.group(1).lower()
-        if user.isdigit() or user in _IG_RESERVED:
+        if user.isdigit() or _is_ig_reserved(user):
             return None
         return Platform.INSTAGRAM, user
     if match := re.match(r"^tt:@?([A-Za-z0-9._]{2,24}|[1-9]\d{4,19})$", text, re.IGNORECASE):
@@ -128,12 +139,12 @@ def extract_target(raw: str) -> tuple[Platform, str] | None:
         return Platform.TIKTOK, ident if ident.isdigit() else ident.lower()
 
     if match := re.match(
-        r"^(?:https?://)?(?:www\.|m\.)?instagram\.com/([A-Za-z0-9._]{1,30})(?:[/?#].*)?$",
+        r"^(?:https?://)?(?:www\.|m\.)?(?:instagram\.com|instagr\.am)/([A-Za-z0-9._]{1,30})(?:[/?#].*)?$",
         text,
         re.IGNORECASE,
     ):
         user = match.group(1).lower()
-        if user in _IG_RESERVED:
+        if _is_ig_reserved(user):
             return None
         return Platform.INSTAGRAM, user
 
@@ -162,11 +173,11 @@ def extract_target(raw: str) -> tuple[Platform, str] | None:
 def extract_targets_from_text(
     text: str, max_uids: int = 50000
 ) -> tuple[list[tuple[Platform, str]], int, int]:
-    """Extract deduplicated (platform, identifier) pairs preserving order."""
     seen: set[str] = set()
     targets: list[tuple[Platform, str]] = []
     skipped = 0
     truncated = 0
+    uid_token_re = re.compile(r"\b([1-9]\d{4,19})\b")
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -176,7 +187,7 @@ def extract_targets_from_text(
             continue
         target = extract_target(stripped)
         if target is None:
-            token_match = _UID_TOKEN_RE.search(stripped)
+            token_match = uid_token_re.search(stripped)
             if token_match:
                 tok = token_match.group(1)
                 target = (
@@ -284,10 +295,16 @@ def format_single_check(
         name_display = html.escape(fb_name) if fb_name else "Không công khai"
         return f"🔎 <b>Kiểm tra nhanh {label}</b>\n\n{status_line}\n👤 <b>Tên {label}:</b> {name_display}"
     if outcome == CheckOutcome.DIE:
+        hint = (
+            "\n💡 <i>Nếu đây là UID Instagram: IG không hỗ trợ check bằng số, "
+            "hãy gửi <code>@username</code> hoặc link Instagram.</i>"
+            if platform == Platform.FACEBOOK and _is_possible_ig_numeric_uid(uid)
+            else ""
+        )
         return (
             f"🔎 <b>Kiểm tra nhanh {label}</b>\n\n"
             f"❌ <b>{id_line}</b> - <b>DIE</b>\n"
-            f"👤 <b>Tên {label}:</b> UID DIE"
+            f"👤 <b>Tên {label}:</b> UID DIE{hint}"
         )
     return (
         f"🔎 <b>Kiểm tra nhanh {label}</b>\n\n⚠️ <b>{id_line}</b> - <b>LỖI MẠNG / KHÔNG XÁC ĐỊNH</b>"
