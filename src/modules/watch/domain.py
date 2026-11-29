@@ -172,7 +172,7 @@ def _format_list_note(note: str, max_len: int = 120) -> str:
     cleaned = " ".join(note.split())
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 1].rstrip() + "…"
-    return html.escape(cleaned).replace("@", "@\u2060").replace(".", ".\u2060")
+    return _format_note_html(cleaned, hidden=False)
 
 
 def parse_add_line(raw: str) -> ParsedWatchInput:

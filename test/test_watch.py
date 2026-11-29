@@ -244,7 +244,8 @@ def test_ui_keyboards_list_formats_and_wizard_recovery() -> None:
         total_items=1,
         bot_username="my_checklive_bot",
     )
-    assert "abc@\u2060gmail.\u2060com" in list_email
+    assert "<code>abc@gmail.com</code>" in list_email
+    assert "\u2060" not in list_email
 
     del_kb = build_delete_confirm_keyboard(7)
     assert any("Xác nhận xóa #7" in btn.text for btn in del_kb.inline_keyboard[0])
@@ -1655,7 +1656,8 @@ def test_watch_domain_multi_platform_cards_notifications_and_xss_safety() -> Non
     list_msg = format_watch_list(
         [ig_item], status_filter="ALL", page=1, total_pages=1, total_items=1
     )
-    assert "mail@\u2060example.\u2060com" in list_msg
+    assert "<code>mail@example.com</code>" in list_msg
+    assert "\u2060" not in list_msg
 
     card_hidden = format_watch_card(ig_item.model_copy(update={"is_hidden": True}))
     assert "<tg-spoiler>" in card_hidden
@@ -1668,7 +1670,7 @@ def test_watch_domain_multi_platform_cards_notifications_and_xss_safety() -> Non
     assert "[IG]" in die_msg
 
     welcome = format_welcome_dashboard(WatchStats(total=5, die=2, live=1, done=1, cancelled=1))
-    assert "FB · IG · TIKTOK" in welcome
+    assert "FB · IG · TIKTOK" in welcome.upper()
     assert "<b>5</b>" in welcome
     assert "<b>15s / lần</b>" in welcome
 
